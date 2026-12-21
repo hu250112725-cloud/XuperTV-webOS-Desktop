@@ -1,0 +1,20 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Super TV · Mando</title>
+<style>body{margin:10vh auto;padding:0 20px;max-width:420px;background:#090d14;color:white;font:16px system-ui;text-align:center}main[hidden]{display:none}main{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}button{font:inherit;font-weight:650;padding:20px 4px;border:1px solid #ffffff24;border-radius:18px;background:#192330;color:white}button:active{background:#34475d}button:last-child{grid-column:1/-1}#play{background:#9af2fa;color:#07101a}p{color:#9af2fa}</style>
+<h1>Super TV</h1><p role="status">Vinculando…</p><main hidden>
+<button id="back">−10 s</button><button id="play">Pausa / ▶</button><button id="forward">+10 s</button>
+<button id="down">Vol −</button><button id="mute">Silencio</button><button id="up">Vol +</button><button id="next">Siguiente episodio</button></main>
+<script>
+const key=location.hash.slice(1), statusLine=document.querySelector('p');
+history.replaceState(null,'','/');
+let failures=0;
+async function send(action){
+ try{
+ const r=await fetch('/'+action,{method:'POST',headers:{'X-Pair':key},cache:'no-store',signal:AbortSignal.timeout(5000)});
+ if(!r.ok)throw Error();
+ statusLine.textContent=(await r.text())||'Vinculado';
+ failures=0;document.querySelector('main').hidden=false;
+ }catch{failures++;document.querySelector('main').hidden=true;statusLine.textContent='Sin conexión. Vuelve a vincular el mando.'}
+}
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>send(b.id));
+async function poll(){if(!document.hidden)await send('status');if(failures<3)setTimeout(poll,1800)} poll();
+</script></html>

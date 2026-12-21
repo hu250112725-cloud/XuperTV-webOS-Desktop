@@ -48,6 +48,12 @@ impl FastStreamEngine {
         }
     }
 
+    pub fn invalidate(&self, key: &str) {
+        if let Ok(mut guard) = self.vod_cache.write() {
+            guard.remove(key);
+        }
+    }
+
     pub fn put_cached(&self, key: String, servers: Vec<StreamServer>) {
         if servers.is_empty() {
             return;

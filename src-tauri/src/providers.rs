@@ -1,4 +1,5 @@
 use crate::models::*;
+use chrono::Datelike;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -7,6 +8,7 @@ use std::time::Duration;
 pub const STARLATINO_SOURCE_ID: &str = "starlatino_xtream";
 pub const TMDB_SOURCE_ID: &str = "tmdb_tercero";
 pub const LAMOVIE_SOURCE_ID: &str = "lamovie_api";
+pub const VIDEOAPI_SOURCE_ID: &str = "videoapi_catalog";
 pub const ANDROIDLATINO_CAT_ID: &str = "androidlatino_live";
 
 struct EnvStr(&'static str);
@@ -30,8 +32,7 @@ const VLC_UA: &str = "VLC/3.0.20 LibVLC/3.0.20";
 
 pub fn build_http_client() -> Client {
     Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(28))
+        .timeout(Duration::from_secs(45))
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)
         .pool_max_idle_per_host(12)
@@ -60,6 +61,58 @@ pub fn norm_search(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Placeholder titles exposed by upstream catalogs for titles that have not
+/// premiered yet. They stay out of the catalog until the provider replaces
+/// them with the real title, which then enters on the next sync automatically.
+pub fn is_placeholder_title(title: &str) -> bool {
+    let n = norm_search(title);
+    n == "sin titulo"
+        || n.starts_with("sin titulo ")
+        || n == "untitled"
+        || n.starts_with("untitled ")
+}
+
+pub fn current_year() -> i32 {
+    chrono::Local::now().year()
+}
+
+pub fn normalize_release_date(raw: Option<&str>) -> Option<String> {
+    let t = raw?.trim();
+    if t.is_empty() || t == "—" || t == "-" {
+        return None;
+    }
+    Some(t.chars().take(10).collect())
+}
+
+/// True when a release date/year is in the future relative to the local date.
+/// Partial dates (year or year-month only) are compared by year.
+pub fn is_unreleased_date(date: Option<&str>, year: Option<&str>) -> bool {
+    let today = chrono::Local::now().date_naive();
+    let current_year = today.year();
+    if let Some(d) = date {
+        let t = d.trim();
+        if t.len() >= 10 {
+            if let Ok(parsed) = chrono::NaiveDate::parse_from_str(&t[..10], "%Y-%m-%d") {
+                return parsed > today;
+            }
+        }
+        if let Some(y) = t.get(..4).and_then(|s| s.parse::<i32>().ok()) {
+            if y > current_year {
+                return true;
+            }
+        }
+    }
+    if let Some(y) = year
+        .and_then(|s| s.trim().get(..4))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        if y > current_year {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn detect_anime(title: &str, group: &str) -> bool {
     let h = format!("{} {}", title, group).to_lowercase();
     const KEYS: &[&str] = &[
@@ -72,23 +125,44 @@ pub fn detect_anime(title: &str, group: &str) -> bool {
     KEYS.iter().any(|k| h.contains(k))
 }
 
-pub fn detect_kids(title: &str, group: &str) -> bool {
-    if detect_anime(title, group) {
-        return false;
-    }
+pub fn is_non_kids_content(title: &str, group: &str) -> bool {
     let h = format!("{} {}", title, group).to_lowercase();
-    const KEYS: &[&str] = &[
-        "infantil", "kids", "niños", "dibujos", "caricaturas", "disney",
-        "pixar", "dreamworks", "nickelodeon", "paw patrol", "peppa", "bluey",
-        "bob esponja", "spongebob", "looney tunes", "tom y jerry", "barbie",
-        "minions", "frozen", "toy story", "animadas",
+    const BLOCK: &[&str] = &[
+        "walking dead", "terror", "horror", "thriller", "suspenso", "crimen",
+        "gore", "zombie", "asesino", "sangre", "narco", "sicario", "exorcist",
+        "conjuring", "saw ", "adulto", "hentai", "+18", "xxx", "guerra",
+        "bélica", "belica", "adiós a los niños", "adios a los ninos",
+        "au revoir les enfants", "niños del maíz", "ninos del maiz",
+        "memoir of a snail", "memorias de un caracol",
     ];
-    KEYS.iter().any(|k| h.contains(k))
+    BLOCK.iter().any(|k| h.contains(k))
 }
 
-fn is_adult_category(group: &str) -> bool {
+pub fn detect_kids(title: &str, group: &str) -> bool {
+    if detect_anime(title, group) || is_non_kids_content(title, group) {
+        return false;
+    }
+    let g = group.to_lowercase();
+    const GROUP_KEYS: &[&str] = &[
+        "infantil", "kids", "niños", "ninos", "dibujos", "caricaturas", "animadas", "familiar",
+    ];
+    if GROUP_KEYS.iter().any(|k| g.contains(k)) {
+        return true;
+    }
+    let h = format!("{} {}", title, group).to_lowercase();
+    const BRAND_KEYS: &[&str] = &[
+        "disney", "pixar", "dreamworks", "nickelodeon", "paw patrol", "peppa", "bluey",
+        "bob esponja", "spongebob", "looney tunes", "tom y jerry", "barbie",
+        "minions", "frozen", "toy story", "snoopy", "mickey", "dora ", "pocoyo",
+    ];
+    BRAND_KEYS.iter().any(|k| h.contains(k))
+}
+
+pub fn is_adult_category(group: &str) -> bool {
     let g = group.to_lowercase();
     g.contains("adulto") || g.contains("hentai") || g.contains("xxx")
+        || g.contains("porno") || g.contains("erotic") || g.contains("erótic")
+        || g.contains("+18") || g.contains("18+")
 }
 
 pub fn matches_service(item: &MediaItem, service_id: &str) -> bool {
@@ -139,25 +213,27 @@ pub fn primary_group_name(raw: Option<&str>) -> String {
 static EDGE_BOOTSTRAP_CACHE: once_cell::sync::Lazy<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>> =
     once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(None));
 
-async fn fetch_edge_bootstrap(client: &Client) -> Option<Value> {
-    {
-        let guard = EDGE_BOOTSTRAP_CACHE.lock().await;
-        if let Some((ts, val)) = guard.as_ref() {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return Some(val.clone());
-            }
-        }
-    }
-    let edge_url = crate::env_config::get(
+fn edge_catalog_url() -> String {
+    crate::env_config::get(
         "SUPERTV_EDGE_CATALOG_URL",
         "https://supertv-v3-worker.supertv-jeremy.workers.dev/api/bootstrap",
-    );
+    )
+}
+
+async fn fetch_edge_bootstrap(client: &Client) -> Option<Value> {
+    let mut guard = EDGE_BOOTSTRAP_CACHE.lock().await;
+    if let Some((ts, val)) = guard.as_ref() {
+        if ts.elapsed() < Duration::from_secs(60) {
+            return Some(val.clone());
+        }
+    }
+    let edge_url = edge_catalog_url();
     if !edge_url.starts_with("https://") {
         return None;
     }
     let resp = client
         .get(&edge_url)
-        .timeout(Duration::from_secs(7))
+        .timeout(Duration::from_secs(25))
         .send()
         .await
         .ok()?;
@@ -165,12 +241,11 @@ async fn fetch_edge_bootstrap(client: &Client) -> Option<Value> {
         return None;
     }
     let v: Value = resp.json().await.ok()?;
-    let mut guard = EDGE_BOOTSTRAP_CACHE.lock().await;
     *guard = Some((std::time::Instant::now(), v.clone()));
     Some(v)
 }
 
-async fn try_load_starlatino_from_edge(
+pub async fn try_load_starlatino_from_edge(
     client: &Client,
 ) -> Option<(Vec<MediaItem>, Vec<MediaItem>, Vec<MediaItem>)> {
     let v = fetch_edge_bootstrap(client).await?;
@@ -179,8 +254,16 @@ async fn try_load_starlatino_from_edge(
             .and_then(|arr| serde_json::from_value::<Vec<MediaItem>>(arr.clone()).ok())
             .unwrap_or_default()
     };
-    let movies = parse_vec("movies");
-    let series = parse_vec("series");
+    let mut movies = parse_vec("movies");
+    let mut series = parse_vec("series");
+    movies.retain(|i| {
+        !is_placeholder_title(&i.title)
+            && !is_unreleased_date(i.release_date.as_deref(), i.year.as_deref())
+    });
+    series.retain(|i| {
+        !is_placeholder_title(&i.title)
+            && !is_unreleased_date(i.release_date.as_deref(), i.year.as_deref())
+    });
     let live = parse_vec("live");
     if movies.is_empty() && series.is_empty() && live.is_empty() {
         return None;
@@ -244,7 +327,7 @@ pub async fn load_starlatino(
             continue;
         }
         let title = val_str(&raw, "name");
-        if title.is_empty() {
+        if title.is_empty() || is_placeholder_title(&title) {
             continue;
         }
         let cat_id = val_str(&raw, "category_id");
@@ -261,9 +344,13 @@ pub async fn load_starlatino(
         let is_anime = detect_anime(&title, &group);
         let is_kids = !is_anime && detect_kids(&title, &group);
         let year = extract_year(&title);
+        if is_unreleased_date(None, year.as_deref()) {
+            continue;
+        }
         movies.push(MediaItem {
             id: format!("{}_vod_{}", STARLATINO_SOURCE_ID, sid),
             title,
+            original_title: None,
             kind: "movie".to_string(),
             source_id: STARLATINO_SOURCE_ID.to_string(),
             source_name: "StarLatino".to_string(),
@@ -272,6 +359,7 @@ pub async fn load_starlatino(
             description: None,
             rating: if !rating.is_empty() && rating != "0" { Some(rating) } else { None },
             year,
+            release_date: None,
             group: Some(group),
             stream_url: Some(format!(
                 "{}/movie/{}/{}/{}.{}",
@@ -296,7 +384,7 @@ pub async fn load_starlatino(
             continue;
         }
         let title = val_str(&raw, "name");
-        if title.is_empty() {
+        if title.is_empty() || is_placeholder_title(&title) {
             continue;
         }
         let cat_id = val_str(&raw, "category_id");
@@ -315,16 +403,21 @@ pub async fn load_starlatino(
         let plot = val_str(&raw, "plot");
         let rating = val_str(&raw, "rating");
         let rel = val_str(&raw, "releaseDate");
+        let release_date = normalize_release_date(Some(rel.as_str()));
         let year = if rel.len() >= 4 {
             Some(rel[..4].to_string())
         } else {
             extract_year(&title)
         };
+        if is_unreleased_date(release_date.as_deref(), year.as_deref()) {
+            continue;
+        }
         let is_anime = detect_anime(&title, &group);
         let is_kids = !is_anime && detect_kids(&title, &group);
         series.push(MediaItem {
             id: format!("{}_series_{}", STARLATINO_SOURCE_ID, sid),
             title,
+            original_title: None,
             kind: "series".to_string(),
             source_id: STARLATINO_SOURCE_ID.to_string(),
             source_name: "StarLatino".to_string(),
@@ -333,6 +426,7 @@ pub async fn load_starlatino(
             description: if plot.is_empty() { None } else { Some(plot) },
             rating: if !rating.is_empty() && rating != "0" { Some(rating) } else { None },
             year,
+            release_date,
             group: Some(group),
             stream_url: None,
             http_headers: hdrs.clone(),
@@ -366,6 +460,7 @@ pub async fn load_starlatino(
         live.push(MediaItem {
             id: format!("{}_live_{}", STARLATINO_SOURCE_ID, sid),
             title,
+            original_title: None,
             kind: "live".to_string(),
             source_id: STARLATINO_SOURCE_ID.to_string(),
             source_name: "StarLatino TV".to_string(),
@@ -374,6 +469,7 @@ pub async fn load_starlatino(
             description: None,
             rating: None,
             year: None,
+            release_date: None,
             group: Some(primary_group_name(Some(&group))),
             stream_url: Some(format!(
                 "{}/live/{}/{}/{}.ts",
@@ -394,89 +490,214 @@ pub async fn load_starlatino(
     (movies, series, live)
 }
 
-pub async fn load_xtream_series_episodes(
-    client: &Client,
-    series_id: &str,
-) -> Vec<SeriesEpisode> {
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_series_info&series_id={}",
-        STARLATINO_BASE,
-        STARLATINO_USER,
-        STARLATINO_PASS,
-        urlencoding::encode(series_id)
-    );
-    let resp = match client.get(&url).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return vec![],
+#[derive(Clone)]
+pub struct XtreamAccess {
+    pub base: String,
+    pub username: String,
+    pub password: String,
+}
+
+pub fn xtream_access_from_stream_url(raw_url: &str) -> Option<XtreamAccess> {
+    let trimmed = raw_url.trim();
+    let rest = if let Some((prefix, rest)) = trimmed.split_once("/movie/") {
+        if !prefix.starts_with("http://") && !prefix.starts_with("https://") {
+            return None;
+        }
+        Some((prefix, rest))
+    } else {
+        trimmed
+            .split_once("/live/")
+            .filter(|(prefix, _)| prefix.starts_with("http://") || prefix.starts_with("https://"))
     };
-    let data: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return vec![],
+    let (prefix, rest) = rest?;
+    let mut parts = rest.split('/');
+    let user_raw = parts.next()?.trim();
+    let pass_raw = parts.next()?.trim();
+    let leaf = parts.next().unwrap_or("").trim();
+    if user_raw.is_empty() || pass_raw.is_empty() || leaf.is_empty() {
+        return None;
+    }
+    let decode = |s: &str| {
+        urlencoding::decode(s)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| s.to_string())
     };
+    Some(XtreamAccess {
+        base: prefix.trim_end_matches('/').to_string(),
+        username: decode(user_raw),
+        password: decode(pass_raw),
+    })
+}
+
+pub fn xtream_access_from_catalog(items: &[MediaItem]) -> Option<XtreamAccess> {
+    items
+        .iter()
+        .filter(|item| item.source_id == STARLATINO_SOURCE_ID)
+        .filter_map(|item| item.stream_url.as_deref())
+        .find_map(xtream_access_from_stream_url)
+}
+
+fn xtream_access_from_bootstrap(v: &Value) -> Option<XtreamAccess> {
+    v.get("movies")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("source_id").and_then(|s| s.as_str()) == Some(STARLATINO_SOURCE_ID))
+        .filter_map(|item| item.get("stream_url").and_then(|s| s.as_str()))
+        .find_map(xtream_access_from_stream_url)
+}
+
+fn env_xtream_access() -> Option<XtreamAccess> {
+    let base = STARLATINO_BASE.to_string();
+    let username = STARLATINO_USER.to_string();
+    let password = STARLATINO_PASS.to_string();
+    if base.trim().is_empty() || username.trim().is_empty() || password.trim().is_empty() {
+        return None;
+    }
+    Some(XtreamAccess {
+        base: base.trim_end_matches('/').to_string(),
+        username,
+        password,
+    })
+}
+
+fn parse_xtream_series_info(data: &Value, series_id: &str, access: &XtreamAccess) -> Vec<SeriesEpisode> {
     let mut eps = Vec::new();
-    if let Some(obj) = data.get("episodes").and_then(|v| v.as_object()) {
-        for (season_key, ep_list) in obj {
-            let s_num = season_key.parse::<i32>().unwrap_or(1);
-            if let Some(arr) = ep_list.as_array() {
-                for ep in arr {
-                    let eid = val_str(ep, "id");
-                    if eid.is_empty() {
-                        continue;
-                    }
-                    let e_num = ep
-                        .get("episode_num")
-                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                        .unwrap_or(1) as i32;
-                    let ext = {
-                        let e = val_str(ep, "container_extension");
-                        if e.is_empty() { "mp4".to_string() } else { e }
-                    };
-                    let title = {
-                        let t = val_str(ep, "title");
-                        if t.is_empty() { format!("Episodio {}", e_num) } else { t }
-                    };
-                    let still = ep
-                        .get("info")
-                        .and_then(|i| i.get("movie_image"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| s.starts_with("http"))
-                        .map(|s| s.to_string());
-                    let overview = ep
-                        .get("info")
-                        .and_then(|i| i.get("plot"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string());
-                    eps.push(SeriesEpisode {
-                        id: format!("sl_ep_{}_{}_{}", series_id, s_num, e_num),
-                        title,
-                        season: s_num,
-                        episode: e_num,
-                        stream_url: format!(
-                            "{}/series/{}/{}/{}.{}",
-                            STARLATINO_BASE, STARLATINO_USER, STARLATINO_PASS, eid, ext
-                        ),
-                        still_url: still,
-                        overview,
-                        lamovie_ep_path: None,
-                        backend_content_id: None,
-                        backend_series_id: None,
-                    });
-                }
+    let Some(obj) = data.get("episodes").and_then(|v| v.as_object()) else {
+        return eps;
+    };
+    for (season_key, ep_list) in obj {
+        let s_num = season_key.parse::<i32>().unwrap_or(1);
+        let Some(arr) = ep_list.as_array() else { continue };
+        for ep in arr {
+            let eid = val_str(ep, "id");
+            if eid.is_empty() {
+                continue;
             }
+            let e_num = ep
+                .get("episode_num")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(1) as i32;
+            let ext = {
+                let e = val_str(ep, "container_extension");
+                if e.is_empty() { "mp4".to_string() } else { e }
+            };
+            let title = {
+                let t = val_str(ep, "title");
+                if t.is_empty() { format!("Episodio {}", e_num) } else { t }
+            };
+            let still = ep
+                .get("info")
+                .and_then(|i| i.get("movie_image"))
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http"))
+                .map(|s| s.to_string());
+            let overview = ep
+                .get("info")
+                .and_then(|i| i.get("plot"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string());
+            eps.push(SeriesEpisode {
+                id: format!("sl_ep_{}_{}_{}", series_id, s_num, e_num),
+                title,
+                season: s_num,
+                episode: e_num,
+                stream_url: format!(
+                    "{}/series/{}/{}/{}.{}",
+                    access.base,
+                    urlencoding::encode(&access.username),
+                    urlencoding::encode(&access.password),
+                    eid,
+                    urlencoding::encode(&ext)
+                ),
+                still_url: still,
+                overview,
+                lamovie_ep_path: None,
+                backend_content_id: None,
+                backend_series_id: None,
+            });
         }
     }
     eps.sort_by_key(|e| (e.season, e.episode));
     eps
 }
 
+async fn fetch_direct_xtream_episodes(
+    client: &Client,
+    series_id: &str,
+    access: &XtreamAccess,
+) -> Option<Vec<SeriesEpisode>> {
+    let url = format!(
+        "{}/player_api.php?username={}&password={}&action=get_series_info&series_id={}",
+        access.base,
+        urlencoding::encode(&access.username),
+        urlencoding::encode(&access.password),
+        urlencoding::encode(series_id)
+    );
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(18))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data: Value = resp.json().await.ok()?;
+    Some(parse_xtream_series_info(&data, series_id, access))
+}
+
+async fn fetch_edge_series_episodes(client: &Client, series_id: &str) -> Vec<SeriesEpisode> {
+    let Ok(base) = reqwest::Url::parse(&edge_catalog_url()) else { return vec![] };
+    if base.scheme() != "https" || !base.path().ends_with("/bootstrap") {
+        return vec![];
+    }
+    let Ok(mut endpoint) = base.join("series") else { return vec![] };
+    endpoint.query_pairs_mut().append_pair("id", series_id);
+    let Ok(resp) = client.get(endpoint).timeout(Duration::from_secs(18)).send().await else {
+        return vec![];
+    };
+    if !resp.status().is_success() {
+        return vec![];
+    }
+    parse_edge_episodes(resp.json().await.unwrap_or_default(), series_id)
+}
+
+pub async fn load_xtream_series_episodes(
+    client: &Client,
+    series_id: &str,
+    catalog_access: Option<XtreamAccess>,
+) -> Vec<SeriesEpisode> {
+    // Worker catalogs omit Xtream credentials, so prefer direct Xtream
+    // with credentials derived from a StarLatino catalog stream URL.
+    let mut access = env_xtream_access().or(catalog_access);
+    if access.is_none() {
+        if let Some(v) = fetch_edge_bootstrap(client).await {
+            access = xtream_access_from_bootstrap(&v);
+        }
+    }
+    if let Some(access) = access.as_ref() {
+        if let Some(eps) = fetch_direct_xtream_episodes(client, series_id, access).await {
+            if !eps.is_empty() {
+                return eps;
+            }
+        }
+    }
+    fetch_edge_series_episodes(client, series_id).await
+}
+
 /// Loads full TMDB Tercero catalog (16 categories × 2 pages, filtering out unreleased future movies!).
 pub async fn load_tmdb_catalog(client: &Client) -> Vec<MediaItem> {
     if let Some(v) = fetch_edge_bootstrap(client).await {
-        if let Some(items) = v
+        if let Some(mut items) = v
             .get("tmdb")
             .and_then(|arr| serde_json::from_value::<Vec<MediaItem>>(arr.clone()).ok())
         {
+            items.retain(|i| {
+                !is_placeholder_title(&i.title)
+                    && !is_unreleased_date(i.release_date.as_deref(), i.year.as_deref())
+            });
             if !items.is_empty() {
                 return items;
             }
@@ -565,7 +786,7 @@ fn normalize_tmdb_item(raw: &Value, group_label: &str, forced_kind: &str) -> Opt
         .unwrap_or("")
         .trim()
         .to_string();
-    if title.is_empty() {
+    if title.is_empty() || is_placeholder_title(&title) {
         return None;
     }
 
@@ -574,19 +795,17 @@ fn normalize_tmdb_item(raw: &Value, group_label: &str, forced_kind: &str) -> Opt
         .or_else(|| raw.get("first_air_date"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    // Skip unreleased future titles (2027+)
-    if date_str.len() >= 4 {
-        if let Ok(yr) = date_str[..4].parse::<i32>() {
-            if yr > 2026 {
-                return None;
-            }
-        }
+    let release_date = normalize_release_date(Some(date_str));
+    // Hide titles that have not premiered yet. They enter the catalog on the
+    // next sync once the provider reports a release date on or before today.
+    if is_unreleased_date(release_date.as_deref(), None) {
+        return None;
     }
-    let year = if date_str.len() >= 4 {
-        Some(date_str[..4].to_string())
-    } else {
-        None
-    };
+    let year = release_date
+        .as_deref()
+        .and_then(|d| d.get(..4))
+        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+        .map(|s| s.to_string());
 
     let poster = raw
         .get("poster_path")
@@ -618,9 +837,18 @@ fn normalize_tmdb_item(raw: &Value, group_label: &str, forced_kind: &str) -> Opt
     let is_anime = (is_anim && orig_lang == "ja") || detect_anime(&title, group_label);
     let is_kids = !is_anime && (genre_ids.contains(&10762) || genre_ids.contains(&10751) || is_anim);
 
+    let original_title = raw
+        .get("original_title")
+        .or_else(|| raw.get("original_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&title))
+        .map(|s| s.to_string());
+
     Some(MediaItem {
         id: format!("tmdb_{}_{}", kind, id),
         title,
+        original_title,
         kind,
         source_id: TMDB_SOURCE_ID.to_string(),
         source_name: "Catálogo Tercero (TMDB)".to_string(),
@@ -629,6 +857,7 @@ fn normalize_tmdb_item(raw: &Value, group_label: &str, forced_kind: &str) -> Opt
         description: overview,
         rating,
         year,
+        release_date,
         group: Some(group_label.to_string()),
         stream_url: None,
         http_headers: HashMap::new(),
@@ -838,65 +1067,643 @@ async fn find_tmdb_id(
 }
 
 /// Loads LaMovie catalog (kept as its own separate server!).
-pub async fn load_lamovie_catalog(client: &Client) -> Vec<MediaItem> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for (path, kind, grp) in [
-        ("/peliculas?page=1", "movie", "LaMovie · Películas"),
-        ("/series?page=1", "series", "LaMovie · Series"),
-    ] {
-        let url = format!("{}{}", LAMOVIE_BASE, path);
-        if let Ok(resp) = client.get(&url).send().await {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(arr) = json
-                    .get("results")
-                    .or_else(|| json.get("items"))
-                    .and_then(|v| v.as_array())
-                {
+const LAMOVIE_MAX_PAGES_PER_SECTION: usize = 400;
+const LAMOVIE_FETCH_CONCURRENCY: usize = 16;
+
+async fn fetch_va_json(client: &Client, url: &str, timeout_secs: u64) -> Option<Value> {
+    for attempt in 0..2 {
+        let res = client
+            .get(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .timeout(Duration::from_secs(timeout_secs))
+            .send()
+            .await;
+        if let Ok(resp) = res {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<Value>().await {
+                    return Some(json);
+                }
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    None
+}
+
+fn parse_videoapi_item(
+    raw: &Value,
+    vtype: &str,
+    default_grp: &str,
+    trending_tmdbs: &HashSet<i64>,
+) -> Option<MediaItem> {
+    let tmdb_id = raw
+        .get("tmdb_id")
+        .or_else(|| raw.get("tmdb"))
+        .and_then(|v| v.as_i64())?;
+    let title = val_str(raw, "title");
+    if title.is_empty() || is_placeholder_title(&title) {
+        return None;
+    }
+    let kind = if vtype == "movie" || vtype == "wwe" {
+        "movie"
+    } else {
+        "series"
+    };
+    let id = format!("videoapi_{}_{}", vtype, tmdb_id);
+
+    let orig_raw = val_str(raw, "original_title");
+    let original_title = if !orig_raw.is_empty() && !orig_raw.eq_ignore_ascii_case(&title) {
+        Some(orig_raw)
+    } else {
+        None
+    };
+
+    let raw_date = {
+        let r = val_str(raw, "release_date");
+        if !r.is_empty() {
+            r
+        } else {
+            let fa = val_str(raw, "first_air_date");
+            if !fa.is_empty() {
+                fa
+            } else {
+                val_str(raw, "content_date")
+            }
+        }
+    };
+    let release_date = normalize_release_date(if raw_date.is_empty() {
+        None
+    } else {
+        Some(raw_date.as_str())
+    });
+
+    let mut year = raw
+        .get("year")
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(|s| s.to_string()))
+        })
+        .unwrap_or_default();
+    if year.is_empty() {
+        if let Some(y) = release_date.as_deref().and_then(|d| d.get(..4)) {
+            year = y.to_string();
+        }
+    }
+    let year_opt = if year.is_empty() || year == "0" {
+        None
+    } else {
+        Some(year.as_str())
+    };
+    if is_unreleased_date(release_date.as_deref(), year_opt) {
+        return None;
+    }
+
+    let poster_path = val_str(raw, "poster_path");
+    let poster_url = if poster_path.starts_with('/') {
+        Some(format!("{}{}", TMDB_IMG_POSTER, poster_path))
+    } else {
+        let raw_poster = val_str(raw, "poster_url");
+        if raw_poster.starts_with("http") {
+            Some(raw_poster.replace("/t/p/w500/", "/t/p/w342/"))
+        } else {
+            None
+        }
+    };
+
+    let backdrop_path = val_str(raw, "backdrop_path");
+    let backdrop_url = if backdrop_path.starts_with('/') {
+        Some(format!("{}{}", TMDB_IMG_BACKDROP, backdrop_path))
+    } else {
+        let raw_bg = val_str(raw, "backdrop_url");
+        if raw_bg.starts_with("http") {
+            Some(raw_bg)
+        } else if poster_path.starts_with('/') {
+            Some(format!("{}{}", TMDB_IMG_BACKDROP, poster_path))
+        } else {
+            None
+        }
+    };
+
+    let overview_raw = val_str(raw, "overview");
+    let description = if overview_raw.is_empty() {
+        None
+    } else {
+        Some(overview_raw)
+    };
+
+    let rating = raw
+        .get("rating")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| format!("{:.1}", r));
+
+    let first_genre = raw
+        .get("genre")
+        .or_else(|| raw.get("genres"))
+        .and_then(|v| {
+            if let Some(s) = v.as_str() {
+                s.split(',')
+                    .map(str::trim)
+                    .find(|p| !p.is_empty())
+                    .map(|p| p.to_string())
+            } else if let Some(arr) = v.as_array() {
+                arr.iter()
+                    .find_map(|x| x.as_str().map(str::trim).filter(|p| !p.is_empty()))
+                    .map(|p| p.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let grp = if trending_tmdbs.contains(&tmdb_id) && vtype == "movie" {
+        "En Tendencia · VideoAPI".to_string()
+    } else if trending_tmdbs.contains(&tmdb_id) && vtype == "tv" {
+        "Series Populares · VideoAPI".to_string()
+    } else if vtype == "novel" {
+        "Novelas · VideoAPI".to_string()
+    } else if vtype == "wwe" {
+        "WWE Eventos · VideoAPI".to_string()
+    } else if vtype == "anime" {
+        if !first_genre.is_empty() {
+            format!("Anime · {}", first_genre)
+        } else {
+            "Anime · VideoAPI".to_string()
+        }
+    } else if !first_genre.is_empty() {
+        format!("VideoAPI · {}", first_genre)
+    } else {
+        default_grp.to_string()
+    };
+
+    let is_anime = vtype == "anime" || detect_anime(&title, &grp);
+    let is_kids = !is_anime && detect_kids(&title, &grp);
+
+    Some(MediaItem {
+        id,
+        title,
+        original_title,
+        kind: kind.to_string(),
+        source_id: VIDEOAPI_SOURCE_ID.to_string(),
+        source_name: "VideoAPI".to_string(),
+        poster_url,
+        backdrop_url,
+        description,
+        rating,
+        year: year_opt.map(|s| s.to_string()),
+        release_date,
+        group: Some(grp),
+        stream_url: None,
+        http_headers: vlc_headers(),
+        tmdb_id: Some(tmdb_id),
+        imdb_id: None,
+        xtream_series_id: None,
+        lamovie_slug: None,
+        backend_content_id: None,
+        is_backend_item: false,
+        is_anime,
+        is_kids,
+    })
+}
+
+/// Loads 100% of VideoAPI's public catalog (~10,510+ items across movies, series, anime, novelas, and WWE)
+/// via documented high-throughput `wordpress/*/latest?limit=250` batch endpoints (~45 requests total).
+pub async fn load_videoapi_catalog(client: &Client) -> Vec<MediaItem> {
+    let endpoints: &[(&str, &str, usize, &str)] = &[
+        ("movie", "https://videoapi.la/api/v1/public/wordpress/movies/latest", 80, "Estrenos · VideoAPI"),
+        ("tv", "https://videoapi.la/api/v1/public/wordpress/tvshows/latest", 30, "Series Nuevas · VideoAPI"),
+        ("anime", "https://videoapi.la/api/v1/public/wordpress/anime/latest", 30, "Anime · VideoAPI"),
+        ("novel", "https://videoapi.la/api/v1/public/wordpress/novels/latest", 15, "Novelas · VideoAPI"),
+        ("wwe", "https://videoapi.la/api/v1/public/wordpress/wwe/latest", 10, "WWE Eventos · VideoAPI"),
+    ];
+
+    // 1) Fetch trending/popular TMDB IDs (5 quick pages) + page 1 of all 5 batch endpoints concurrently!
+    let trend_client = client.clone();
+    let trend_task = tokio::spawn(async move {
+        let mut ids = HashSet::new();
+        let mut th = Vec::new();
+        for (vt, max_p) in [("movie", 3usize), ("tv", 2usize)] {
+            for p in 1..=max_p {
+                let c = trend_client.clone();
+                let u = format!(
+                    "https://videoapi.la/api/v1/public/catalog?type={}&page={}&order=views_total&direction=desc",
+                    vt, p
+                );
+                th.push(tokio::spawn(async move { fetch_va_json(&c, &u, 10).await }));
+            }
+        }
+        for h in th {
+            if let Ok(Some(json)) = h.await {
+                if let Some(arr) = json.get("items").and_then(|v| v.as_array()) {
                     for raw in arr {
-                        let slug = val_str(raw, "slug");
-                        let title = val_str(raw, "title");
-                        if slug.is_empty() || title.is_empty() {
-                            continue;
+                        if let Some(tid) = raw.get("tmdb").or_else(|| raw.get("tmdb_id")).and_then(|v| v.as_i64()) {
+                            ids.insert(tid);
                         }
-                        let id = format!("lamovie_{}_{}", kind, slug);
-                        if !seen.insert(id.clone()) {
-                            continue;
-                        }
-                        let poster = val_str(raw, "poster_tmdb")
-                            .if_empty(|| val_str(raw, "image"));
-                        let backdrop = val_str(raw, "backdrop");
-                        let year = val_str(raw, "year");
-                        let rating = val_str(raw, "rating");
-                        let is_anime = detect_anime(&title, grp);
-                        let is_kids = !is_anime && detect_kids(&title, grp);
-                        out.push(MediaItem {
-                            id,
-                            title,
-                            kind: kind.to_string(),
-                            source_id: LAMOVIE_SOURCE_ID.to_string(),
-                            source_name: "Servidor LaMovie".to_string(),
-                            poster_url: if poster.starts_with("http") { Some(poster) } else { None },
-                            backdrop_url: if backdrop.starts_with("http") { Some(backdrop) } else { None },
-                            description: None,
-                            rating: if !rating.is_empty() && rating != "0" { Some(rating) } else { None },
-                            year: if year.is_empty() { None } else { Some(year) },
-                            group: Some(grp.to_string()),
-                            stream_url: None,
-                            http_headers: vlc_headers(),
-                            tmdb_id: None,
-                            imdb_id: None,
-                            xtream_series_id: None,
-                            lamovie_slug: Some(slug),
-                            backend_content_id: None,
-                            is_backend_item: false,
-                            is_anime,
-                            is_kids,
-                        });
                     }
                 }
             }
         }
+        ids
+    });
+
+    let mut first_handles = Vec::with_capacity(endpoints.len());
+    for &(vtype, base_url, max_cap, default_grp) in endpoints {
+        let c = client.clone();
+        let u = format!("{}?page=1&limit=250", base_url);
+        first_handles.push(tokio::spawn(async move {
+            let json = fetch_va_json(&c, &u, 15).await;
+            (vtype, base_url, max_cap, default_grp, json)
+        }));
+    }
+
+    let mut first_pages = Vec::with_capacity(endpoints.len());
+    for h in first_handles {
+        if let Ok(res) = h.await {
+            first_pages.push(res);
+        }
+    }
+
+    // 2) Spawn all remaining pages (2..=total_pages) across all 5 categories with Semaphore(10).
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
+    let mut rest_handles = Vec::new();
+    for (vtype, base_url, max_cap, default_grp, json_opt) in &first_pages {
+        let total_pages = json_opt
+            .as_ref()
+            .and_then(|j| j.get("pagination"))
+            .and_then(|p| p.get("total_pages"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .min(*max_cap as u64) as usize;
+        for page in 2..=total_pages {
+            let c = client.clone();
+            let permit_sem = sem.clone();
+            let u = format!("{}?page={}&limit=250", base_url, page);
+            let vt = *vtype;
+            let dg = *default_grp;
+            rest_handles.push(tokio::spawn(async move {
+                let _permit = permit_sem.acquire().await.ok();
+                let json = fetch_va_json(&c, &u, 15).await;
+                (vt, dg, json)
+            }));
+        }
+    }
+
+    let trending_tmdbs = trend_task.await.unwrap_or_default();
+
+    let mut out = Vec::with_capacity(11_000);
+    let mut seen = HashSet::with_capacity(11_000);
+
+    for (vtype, _, _, default_grp, json_opt) in first_pages {
+        if let Some(json) = json_opt {
+            if let Some(arr) = json.get("items").and_then(|v| v.as_array()) {
+                for raw in arr {
+                    if let Some(item) = parse_videoapi_item(raw, vtype, default_grp, &trending_tmdbs) {
+                        if seen.insert(item.id.clone()) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for h in rest_handles {
+        if let Ok((vtype, default_grp, Some(json))) = h.await {
+            if let Some(arr) = json.get("items").and_then(|v| v.as_array()) {
+                for raw in arr {
+                    if let Some(item) = parse_videoapi_item(raw, vtype, default_grp, &trending_tmdbs) {
+                        if seen.insert(item.id.clone()) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Fast concurrent live search against VideoAPI public catalog (for instant search results).
+pub async fn search_videoapi_live(client: &Client, query: &str) -> Vec<MediaItem> {
+    let q = query.trim();
+    if q.len() < 2 {
+        return vec![];
+    }
+    let encoded = urlencoding::encode(q).into_owned();
+    let types = [
+        ("movie", "VideoAPI · Películas"),
+        ("tv", "VideoAPI · Series"),
+        ("anime", "Anime · VideoAPI"),
+        ("novel", "Novelas · VideoAPI"),
+    ];
+    let mut handles = Vec::with_capacity(types.len());
+    for (vt, grp) in types {
+        let c = client.clone();
+        let u = format!(
+            "https://videoapi.la/api/v1/public/catalog?type={}&page=1&search={}",
+            vt, encoded
+        );
+        handles.push(tokio::spawn(async move {
+            let resp = c
+                .get(&u)
+                .header("Accept", "application/json")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json = resp.json::<Value>().await.ok()?;
+            Some((vt, grp, json))
+        }));
+    }
+    let empty_trend = HashSet::new();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for h in handles {
+        if let Ok(Some((vt, grp, json))) = h.await {
+            if let Some(arr) = json.get("items").and_then(|v| v.as_array()) {
+                for raw in arr {
+                    if let Some(item) = parse_videoapi_item(raw, vt, grp, &empty_trend) {
+                        if seen.insert(item.id.clone()) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fetches Spanish (`es-MX`) and original TMDB title aliases for a `tmdb_id` so VideoAPI cards
+/// cross-match direct StarLatino/Magis native `libmpv` streams even when titles are in English.
+pub async fn fetch_tmdb_title_aliases(client: &Client, tmdb_id: i64, kind: &str) -> Vec<String> {
+    let t = if kind == "series" { "tv" } else { "movie" };
+    let url = format!(
+        "{}/{}/{}?api_key={}&language=es-MX",
+        TMDB_BASE, t, tmdb_id, TMDB_API_KEY
+    );
+    let Ok(resp) = client.get(&url).timeout(Duration::from_secs(3)).send().await else {
+        return vec![];
+    };
+    let Ok(json) = resp.json::<Value>().await else {
+        return vec![];
+    };
+    let mut aliases = Vec::new();
+    for key in ["title", "name", "original_title", "original_name"] {
+        let s = val_str(&json, key);
+        if !s.is_empty() && !aliases.iter().any(|a: &String| a.eq_ignore_ascii_case(&s)) {
+            aliases.push(s);
+        }
+    }
+    aliases
+}
+
+/// Fetches real TMDB seasons & episodes (with Spanish titles, stills, and synopses)
+/// so every VideoAPI series, anime, and novela displays a complete clickable episode list.
+pub async fn fetch_tmdb_series_episodes(client: &Client, tmdb_id: i64) -> Vec<SeriesEpisode> {
+    let url = format!(
+        "{}/tv/{}?api_key={}&language=es-MX",
+        TMDB_BASE, tmdb_id, TMDB_API_KEY
+    );
+    let Ok(resp) = client.get(&url).timeout(Duration::from_secs(5)).send().await else {
+        return vec![];
+    };
+    let Ok(json) = resp.json::<Value>().await else {
+        return vec![];
+    };
+    let season_nums: Vec<i32> = json
+        .get("seasons")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("season_number").and_then(|n| n.as_i64()).map(|n| n as i32))
+                .filter(|&n| n >= 1)
+                .take(12)
+                .collect()
+        })
+        .unwrap_or_default();
+    if season_nums.is_empty() {
+        return vec![];
+    }
+
+    let mut handles = Vec::with_capacity(season_nums.len());
+    for sn in season_nums {
+        let c = client.clone();
+        let su = format!(
+            "{}/tv/{}/season/{}?api_key={}&language=es-MX",
+            TMDB_BASE, tmdb_id, sn, TMDB_API_KEY
+        );
+        handles.push(tokio::spawn(async move {
+            let r = c.get(&su).timeout(Duration::from_secs(5)).send().await.ok()?;
+            let sj = r.json::<Value>().await.ok()?;
+            Some((sn, sj))
+        }));
+    }
+
+    let mut eps = Vec::new();
+    for h in handles {
+        if let Ok(Some((sn, sj))) = h.await {
+            if let Some(arr) = sj.get("episodes").and_then(|v| v.as_array()) {
+                for raw in arr {
+                    let ep_num = raw
+                        .get("episode_number")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    if ep_num <= 0 {
+                        continue;
+                    }
+                    let title = {
+                        let t = val_str(raw, "name");
+                        if t.is_empty() {
+                            format!("Episodio {}", ep_num)
+                        } else {
+                            t
+                        }
+                    };
+                    let still_url = raw
+                        .get("still_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| s.starts_with('/'))
+                        .map(|p| format!("{}{}", TMDB_IMG_POSTER, p));
+                    let overview = {
+                        let o = val_str(raw, "overview");
+                        if o.is_empty() { None } else { Some(o) }
+                    };
+                    eps.push(SeriesEpisode {
+                        id: format!("tmdb_ep_{}_{}_{}", tmdb_id, sn, ep_num),
+                        title,
+                        season: sn,
+                        episode: ep_num,
+                        stream_url: String::new(),
+                        still_url,
+                        overview,
+                        lamovie_ep_path: None,
+                        backend_content_id: None,
+                        backend_series_id: None,
+                    });
+                }
+            }
+        }
+    }
+    eps.sort_by_key(|e| (e.season, e.episode));
+    eps
+}
+
+fn parse_lamovie_page(json: &Value, kind: &str, default_grp: &str, out: &mut Vec<MediaItem>, seen: &mut HashSet<String>) {
+    let arr = json
+        .get("movies")
+        .or_else(|| json.get("series"))
+        .or_else(|| json.get("results"))
+        .or_else(|| json.get("items"))
+        .and_then(|v| v.as_array());
+    let Some(arr) = arr else { return };
+
+    for raw in arr {
+        let slug = val_str(raw, "slug");
+        let title = val_str(raw, "title").if_empty(|| val_str(raw, "name"));
+        if slug.is_empty() || title.is_empty() || is_placeholder_title(&title) {
+            continue;
+        }
+        let id = format!("lamovie_{}_{}", kind, slug);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let poster = val_str(raw, "tmdb_poster")
+            .if_empty(|| val_str(raw, "poster_tmdb"))
+            .if_empty(|| val_str(raw, "image"));
+        let backdrop = val_str(raw, "tmdb_backdrop")
+            .if_empty(|| val_str(raw, "backdrop"));
+        let description = val_str(raw, "overview")
+            .if_empty(|| val_str(raw, "description"));
+        let mut year = val_str(raw, "year");
+        let raw_date = val_str(raw, "release_date")
+            .if_empty(|| val_str(raw, "releaseDate"))
+            .if_empty(|| val_str(raw, "first_air_date"));
+        let release_date = normalize_release_date(Some(raw_date.as_str()));
+        if year.is_empty() || year == "—" || year == "-" {
+            if let Some(d) = release_date.as_deref().and_then(|d| d.get(..4)) {
+                year = d.to_string();
+            }
+        }
+        let year_opt = if year.is_empty() || year == "—" || year == "-" {
+            None
+        } else {
+            Some(year.as_str())
+        };
+        if is_unreleased_date(release_date.as_deref(), year_opt) {
+            continue;
+        }
+        let rating = val_str(raw, "rating").if_empty(|| val_str(raw, "vote_average"));
+        let tmdb_id = raw.get("tmdb_id").and_then(|v| v.as_i64());
+
+        let genre_name = raw
+            .get("genres")
+            .and_then(|v| v.as_array())
+            .and_then(|g| g.first())
+            .and_then(|f| f.as_str().map(|s| s.to_string()).or_else(|| f.get("name").and_then(|n| n.as_str()).map(|s| s.to_string())))
+            .unwrap_or_default();
+        let grp = if !genre_name.is_empty() {
+            format!("LaMovie · {}", genre_name)
+        } else {
+            default_grp.to_string()
+        };
+
+        let is_anime = detect_anime(&title, &grp);
+        let is_kids = !is_anime && detect_kids(&title, &grp);
+        out.push(MediaItem {
+            id,
+            title,
+            original_title: None,
+            kind: kind.to_string(),
+            source_id: LAMOVIE_SOURCE_ID.to_string(),
+            source_name: "Servidor LaMovie".to_string(),
+            poster_url: if poster.starts_with("http") { Some(poster) } else { None },
+            backdrop_url: if backdrop.starts_with("http") { Some(backdrop) } else { None },
+            description: if description.is_empty() { None } else { Some(description) },
+            rating: if !rating.is_empty() && rating != "0" { Some(rating) } else { None },
+            year: year_opt.map(|s| s.to_string()),
+            release_date,
+            group: Some(grp),
+            stream_url: None,
+            http_headers: vlc_headers(),
+            tmdb_id,
+            imdb_id: None,
+            xtream_series_id: None,
+            lamovie_slug: Some(slug),
+            backend_content_id: None,
+            is_backend_item: false,
+            is_anime,
+            is_kids,
+        });
+    }
+}
+
+async fn fetch_lamovie_section(
+    client: &Client,
+    base_path: &str,
+    kind: &str,
+    default_grp: &str,
+    out: &mut Vec<MediaItem>,
+    seen: &mut HashSet<String>,
+) {
+    let first_url = format!("{}{}?page=1", LAMOVIE_BASE, base_path);
+    let Ok(resp) = client.get(&first_url).timeout(Duration::from_secs(12)).send().await else {
+        return;
+    };
+    let Ok(first_json) = resp.json::<Value>().await else {
+        return;
+    };
+    parse_lamovie_page(&first_json, kind, default_grp, out, seen);
+
+    let total_pages = first_json
+        .get("total_pages")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(1)
+        .min(LAMOVIE_MAX_PAGES_PER_SECTION as u64) as usize;
+
+    if total_pages <= 1 {
+        return;
+    }
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(LAMOVIE_FETCH_CONCURRENCY));
+    let mut handles = Vec::with_capacity(total_pages - 1);
+    for page in 2..=total_pages {
+        let c = client.clone();
+        let url = format!("{}{}?page={}", LAMOVIE_BASE, base_path, page);
+        let permit_sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire().await.ok();
+            let resp = c.get(&url).timeout(Duration::from_secs(12)).send().await.ok()?;
+            resp.json::<Value>().await.ok()
+        }));
+    }
+    for h in handles {
+        if let Ok(Some(json)) = h.await {
+            parse_lamovie_page(&json, kind, default_grp, out, seen);
+        }
+    }
+}
+
+pub async fn load_lamovie_catalog(client: &Client) -> Vec<MediaItem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (path, kind, grp) in [
+        ("/peliculas", "movie", "LaMovie · Películas"),
+        ("/series", "series", "LaMovie · Series"),
+    ] {
+        fetch_lamovie_section(client, path, kind, grp, &mut out, &mut seen).await;
     }
     if out.len() < 40 {
         // Fallback: populate Servidor LaMovie with ~160 distributed TMDB titles across 6 categories
@@ -1047,6 +1854,7 @@ pub async fn load_m3u_channels(
             channels.push(MediaItem {
                 id: format!("{}_ch_{}", source_id, idx),
                 title,
+                original_title: None,
                 kind: "live".to_string(),
                 source_id: source_id.to_string(),
                 source_name: source_name.to_string(),
@@ -1055,6 +1863,7 @@ pub async fn load_m3u_channels(
                 description: None,
                 rating: None,
                 year: None,
+                release_date: None,
                 group: Some(grp),
                 stream_url: Some(line.to_string()),
                 http_headers: hdrs.clone(),
@@ -1203,6 +2012,25 @@ pub async fn fetch_tmdb_person_detail(client: &Client, person_id: i64) -> Option
     })
 }
 
+/// TMDB recommendations for a title, as TMDB ids in TMDB's own ranking order.
+pub async fn fetch_tmdb_recommendation_ids(client: &Client, tmdb_id: i64, kind: &str) -> Vec<i64> {
+    let t = if kind == "series" { "tv" } else { "movie" };
+    let url = format!(
+        "{}/{}/{}/recommendations?api_key={}&language=es-MX&page=1",
+        TMDB_BASE, t, tmdb_id, TMDB_API_KEY
+    );
+    let Ok(resp) = client.get(&url).timeout(Duration::from_secs(8)).send().await else {
+        return vec![];
+    };
+    let Ok(data) = resp.json::<Value>().await else {
+        return vec![];
+    };
+    data.get("results")
+        .and_then(|v| v.as_array())
+        .map(|rows| rows.iter().filter_map(|r| r.get("id").and_then(|v| v.as_i64())).take(40).collect())
+        .unwrap_or_default()
+}
+
 /// Vesper v1.5: Official transparent TMDB title logo for Hero.
 pub async fn fetch_tmdb_title_logo(client: &Client, tmdb_id: i64, kind: &str) -> Option<String> {
     let t = if kind == "series" { "tv" } else { "movie" };
@@ -1284,6 +2112,7 @@ pub async fn fetch_stremio_addon_rows(client: &Client, manifest_url: &str) -> Ve
                 Some(MediaItem {
                     id: format!("stremio_{}_{}", ctype, id),
                     title: title.clone(),
+                    original_title: None,
                     kind: ctype.to_string(),
                     source_id: "stremio_addon".to_string(),
                     source_name: addon_name.clone(),
@@ -1292,6 +2121,7 @@ pub async fn fetch_stremio_addon_rows(client: &Client, manifest_url: &str) -> Ve
                     description: desc,
                     rating,
                     year,
+                    release_date: None,
                     group: Some(format!("{} · {}", addon_name, cname)),
                     stream_url: None,
                     http_headers: HashMap::new(),
@@ -1583,4 +2413,71 @@ pub async fn fetch_iptv_org_logos(client: &Client) -> HashMap<String, String> {
         });
     }
     map
+}
+
+fn parse_edge_episodes(data: Value, series_id: &str) -> Vec<SeriesEpisode> {
+    let mut episodes: Vec<_> = data.as_array().into_iter().flatten()
+        .filter_map(|value| serde_json::from_value::<SeriesEpisode>(value.clone()).ok())
+        .filter(|ep| !ep.id.is_empty() && (ep.stream_url.starts_with("https://") || ep.stream_url.starts_with("http://")))
+        .map(|mut ep| {
+            ep.id = format!("sl_ep_{}_{}_{}", series_id, ep.season, ep.episode);
+            ep
+        }).collect();
+    episodes.sort_by_key(|ep| (ep.season, ep.episode));
+    episodes
+}
+
+#[test]
+fn edge_episode_contract() {
+    let rows = parse_edge_episodes(serde_json::json!([
+        {"id": "1", "title": "Piloto", "season": 1, "episode": 1, "stream_url": "https://example.org/test"},
+        {"id": "2", "title": "Dos", "season": 1, "episode": 2, "stream_url": ""},
+        null
+    ]), "13");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "sl_ep_13_1_1");
+}
+
+#[test]
+fn xtream_access_is_derived_from_catalog_stream_url() {
+    let access = xtream_access_from_stream_url(
+        "https://panel.example.com/movie/demoUser/p%40ss/567513.mp4",
+    )
+    .expect("catalog stream URL should contain Xtream access");
+    assert_eq!(access.base, "https://panel.example.com");
+    assert_eq!(access.username, "demoUser");
+    assert_eq!(access.password, "p@ss");
+    assert!(xtream_access_from_stream_url("https://cdn.example.com/movie.mp4").is_none());
+    assert!(xtream_access_from_stream_url("https://panel.example.com/movie//pass/1.mp4").is_none());
+}
+
+#[test]
+fn direct_xtream_series_info_is_parsed_into_playable_episodes() {
+    let access = XtreamAccess {
+        base: "https://panel.example.com".to_string(),
+        username: "u".to_string(),
+        password: "p".to_string(),
+    };
+    let data = serde_json::json!({
+        "seasons": [{"season_number": 1}],
+        "episodes": {
+            "1": [
+                {"id": 101, "episode_num": 1, "title": "Piloto", "container_extension": "mkv",
+                 "info": {"plot": "Uno", "movie_image": "http://img.example/1.jpg"}},
+                {"id": 102, "episode_num": 2, "title": "", "container_extension": ""}
+            ],
+            "2": [{"id": 201, "episode_num": 1, "title": "Segunda", "container_extension": "mp4"}]
+        }
+    });
+    let eps = parse_xtream_series_info(&data, "3907", &access);
+    assert_eq!(eps.len(), 3);
+    assert_eq!(eps[0].id, "sl_ep_3907_1_1");
+    assert_eq!(eps[0].title, "Piloto");
+    assert_eq!(eps[0].stream_url, "https://panel.example.com/series/u/p/101.mkv");
+    assert_eq!(eps[0].overview.as_deref(), Some("Uno"));
+    assert_eq!(eps[0].still_url.as_deref(), Some("http://img.example/1.jpg"));
+    assert_eq!(eps[1].title, "Episodio 2");
+    assert_eq!(eps[1].stream_url, "https://panel.example.com/series/u/p/102.mp4");
+    assert_eq!((eps[2].season, eps[2].episode), (2, 1));
+    assert!(parse_xtream_series_info(&serde_json::json!({"seasons": []}), "2046", &access).is_empty());
 }

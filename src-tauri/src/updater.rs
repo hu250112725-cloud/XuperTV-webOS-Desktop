@@ -16,178 +16,216 @@ pub struct UpdateCheckResult {
     pub release_page_url: String,
 }
 
-fn parse_semver(raw: &str) -> (u32, u32, u32) {
-    let clean = raw.trim().trim_start_matches(['v', 'V']);
-    let parts: Vec<u32> = clean
-        .split('.')
-        .take(3)
-        .map(|p| {
-            p.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-                .unwrap_or(0)
-        })
-        .collect();
-    (
-        *parts.first().unwrap_or(&0),
-        *parts.get(1).unwrap_or(&0),
-        *parts.get(2).unwrap_or(&0),
-    )
+const RELEASES: &str = "https://github.com/Jeremy200045/XuperTV-webOS-Desktop/releases";
+const LIMIT: u64 = 512 * 1024 * 1024;
+
+struct Installer {
+    url: String,
+    size: u64,
+    digest: String,
 }
 
-pub async fn check_for_updates(client: &Client) -> Result<UpdateCheckResult, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let api_url = crate::env_config::get("SUPERTV_UPDATE_URL", DEFAULT_GITHUB_RELEASE_API);
-
-    let resp = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", format!("SuperTV/{}", current))
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|e| format!("No se pudo consultar actualizaciones: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Ok(UpdateCheckResult {
-            current_version: current.clone(),
-            latest_version: current,
-            has_update: false,
-            notes: "Aún no hay una versión publicada en GitHub Releases.".to_string(),
-            download_url: None,
-            release_page_url: "https://github.com/Jeremy200045/XuperTV-webOS-Desktop/releases".to_string(),
-        });
+impl Installer {
+    fn matches(&self, size: u64, hash: &[u8]) -> bool {
+        size == self.size
+            && hash.iter().map(|b| format!("{b:02x}")).collect::<String>() == self.digest
     }
+}
 
-    let json: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Respuesta inválida de actualizaciones: {}", e))?;
+fn newer(tag: &str) -> bool {
+    let Ok(v) = semver::Version::parse(tag.trim_start_matches(['v', 'V'])) else {
+        return false;
+    };
+    v.pre.is_empty()
+        && semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .is_ok_and(|current| v.cmp_precedence(&current).is_gt())
+}
 
-    let latest = json
-        .get("tag_name")
-        .or_else(|| json.get("version"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(&current)
-        .trim_start_matches(['v', 'V'])
-        .to_string();
-
-    let notes = json
-        .get("body")
-        .or_else(|| json.get("notes"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("Mejoras de rendimiento y estabilidad.")
-        .trim()
-        .to_string();
-
-    let release_page = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/Jeremy200045/XuperTV-webOS-Desktop/releases")
-        .to_string();
-
-    // Pick best asset for current OS (Windows .exe installer/portable, macOS .dmg, Linux .AppImage)
-    let mut dl_url: Option<String> = json
-        .get("url")
-        .and_then(|v| v.as_str())
-        .filter(|u| u.ends_with(".exe") || u.ends_with(".dmg") || u.ends_with(".AppImage"))
-        .map(|s| s.to_string());
-
-    if dl_url.is_none() {
-        if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-            #[cfg(windows)]
-            let wanted: &[&str] = &[".exe", ".msi"];
-            #[cfg(target_os = "macos")]
-            let wanted: &[&str] = &[".dmg", ".app.tar.gz"];
-            #[cfg(target_os = "linux")]
-            let wanted: &[&str] = &[".AppImage", ".deb"];
-            #[cfg(target_os = "android")]
-            let wanted: &[&str] = &[".apk"];
-            #[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
-            let wanted: &[&str] = &[".zip"];
-
-            for ext in wanted {
-                if let Some(found) = assets.iter().find(|a| {
-                    a.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|n| n.to_lowercase().ends_with(&ext.to_lowercase()))
-                }) {
-                    if let Some(u) = found.get("browser_download_url").and_then(|v| v.as_str()) {
-                        dl_url = Some(u.to_string());
-                        break;
-                    }
-                }
-            }
+fn installer(json: &Value) -> Option<Installer> {
+    let tag = json["tag_name"].as_str()?;
+    if !newer(tag) || json["draft"] == true || json["prerelease"] == true {
+        return None;
+    }
+    let prefix = format!("{RELEASES}/download/{tag}/");
+    json["assets"].as_array()?.iter().find_map(|asset| {
+        let url = asset["browser_download_url"].as_str()?;
+        let file = url.strip_prefix(&prefix)?;
+        let size = asset["size"].as_u64()?;
+        let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+        if file.contains(['/', '?', '#', '\\'])
+            || !file.to_ascii_lowercase().ends_with("-setup.exe")
+            || !(1..=LIMIT).contains(&size)
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
         }
-    }
-
-    let has_update = parse_semver(&latest) > parse_semver(&current);
-    Ok(UpdateCheckResult {
-        current_version: current,
-        latest_version: latest,
-        has_update,
-        notes,
-        download_url: dl_url,
-        release_page_url: release_page,
+        Some(Installer {
+            url: url.into(),
+            size,
+            digest: digest.to_lowercase(),
+        })
     })
 }
 
-pub async fn download_and_launch_update(client: &Client, download_url: &str) -> Result<String, String> {
-    if !download_url.starts_with("https://") {
-        return Err("Solo se permiten actualizaciones por HTTPS seguro.".to_string());
+async fn release(client: &Client, api: &str) -> Result<Value, String> {
+    if !api.starts_with("https://") {
+        return Err("La consulta requiere HTTPS".into());
     }
-    let resp = client
-        .get(download_url)
-        .header("User-Agent", "SuperTV-Updater/3.0")
+    let response = client
+        .get(api)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "SuperTV-Updater")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Error consultando versiones: {}", e.without_url()))?;
+    if response.url().scheme() != "https"
+        || (api == DEFAULT_GITHUB_RELEASE_API
+            && response.url().host_str() != Some("api.github.com"))
+    {
+        return Err("Destino de actualización no válido".into());
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Respuesta de actualización inválida".into())
+}
+
+pub async fn check_for_updates(client: &Client) -> Result<UpdateCheckResult, String> {
+    let api = crate::env_config::get("SUPERTV_UPDATE_URL", DEFAULT_GITHUB_RELEASE_API);
+    let json = release(client, &api).await?;
+    let latest = json["tag_name"]
+        .as_str()
+        .or_else(|| json["version"].as_str())
+        .unwrap_or("");
+    let has_update = newer(latest) && json["draft"] != true && json["prerelease"] != true;
+    // Custom feeds and non-Windows packages are notifications only.
+    let download_url = if cfg!(windows) && api == DEFAULT_GITHUB_RELEASE_API {
+        installer(&json).map(|a| a.url)
+    } else {
+        None
+    };
+    Ok(UpdateCheckResult {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        latest_version: latest.trim_start_matches(['v', 'V']).into(),
+        has_update,
+        notes: json["body"]
+            .as_str()
+            .or_else(|| json["notes"].as_str())
+            .unwrap_or("")
+            .into(),
+        download_url,
+        release_page_url: RELEASES.into(),
+    })
+}
+
+#[cfg(not(windows))]
+pub async fn download_and_launch_update(_: &Client, _: &str) -> Result<String, String> {
+    Err("Usa la descarga manual de Releases en esta plataforma".into())
+}
+
+#[cfg(windows)]
+pub async fn download_and_launch_update(
+    client: &Client,
+    download_url: &str,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    let asset = installer(&release(client, DEFAULT_GITHUB_RELEASE_API).await?)
+        .filter(|a| a.url == download_url)
+        .ok_or("No coincide con el instalador oficial vigente")?;
+    let mut response = client
+        .get(&asset.url)
         .timeout(Duration::from_secs(300))
         .send()
         .await
-        .map_err(|e| format!("Error descargando actualización: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} al descargar actualización", resp.status()));
+        .map_err(|e| e.without_url().to_string())?;
+    if response.status() != reqwest::StatusCode::OK || response.url().scheme() != "https" {
+        return Err("Descarga de actualización no válida".into());
     }
-    let bytes = resp
-        .bytes()
+    let dir = dirs::data_local_dir()
+        .ok_or("Falta directorio local")?
+        .join("SuperTV-Tauri")
+        .join("updates");
+    tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|e| format!("Error leyendo instalador: {}", e))?;
-
-    let is_setup = download_url.to_lowercase().contains("setup")
-        || download_url.to_lowercase().contains("installer")
-        || download_url.to_lowercase().ends_with(".msi");
-
-    let tmp_path = std::env::temp_dir().join(if is_setup {
-        "SuperTV_Setup_Update.exe"
-    } else {
-        "SuperTV_Portable_Update.exe"
-    });
-    tokio::fs::write(&tmp_path, &bytes)
+        .map_err(|e| e.to_string())?;
+    let path = dir.join(format!(
+        "SuperTV-{}-{}-setup.exe",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
         .await
-        .map_err(|e| format!("No se pudo guardar actualización: {}", e))?;
+        .map_err(|e| e.to_string())?;
+    let result = async {
+        let mut hash = Sha256::new();
+        let mut size = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Descarga interrumpida")?
+        {
+            size += chunk.len() as u64;
+            if size > asset.size {
+                return Err("Tamaño de instalador incorrecto".to_string());
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        file.flush().await.map_err(|e| e.to_string())?;
+        drop(file);
+        if !asset.matches(size, &hash.finalize()) {
+            return Err("No se pudo verificar el instalador".into());
+        }
+        std::process::Command::new(&path)
+            .current_dir(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok("Instalador verificado e iniciado.".into())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        if is_setup {
-            let _ = std::process::Command::new(&tmp_path).spawn();
-        } else if let Ok(cur_exe) = std::env::current_exe() {
-            // Safe atomic swap for portable SuperTV.exe after exit, then auto-relaunch!
-            let bat = std::env::temp_dir().join("supertv_apply_update.bat");
-            let script = format!(
-                "@echo off\r\ntimeout /t 2 /nobreak >nul\r\ncopy /Y \"{}\" \"{}\" >nul\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
-                tmp_path.display(),
-                cur_exe.display(),
-                cur_exe.display()
-            );
-            let _ = std::fs::write(&bat, script);
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", &bat.to_string_lossy()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_new_official_setups_with_digest() {
+        let mut j = serde_json::json!({"tag_name":"v99.0.0","assets":[{
+            "size":42, "digest":format!("sha256:{}", "a".repeat(64)),
+            "browser_download_url":format!("{RELEASES}/download/v99.0.0/SuperTV-setup.exe")
+        }]});
+        let asset = installer(&j).unwrap();
+        assert!(asset.matches(42, &[0xaa; 32]));
+        assert!(!asset.matches(41, &[0xaa; 32]));
+        assert!(!asset.matches(42, &[0xab; 32]));
+        for bad in [
+            "https://example.org/setup.exe",
+            &format!("{RELEASES}/download/v99.0.0/file.zip"),
+        ] {
+            let mut other = j.clone();
+            other["assets"][0]["browser_download_url"] = bad.into();
+            assert!(installer(&other).is_none());
+        }
+        j["assets"][0]["digest"] = Value::Null;
+        assert!(installer(&j).is_none());
+        for bad in [
+            "v0.1.1",
+            "v99.0.0-beta",
+            "v99.2bad",
+            env!("CARGO_PKG_VERSION"),
+        ] {
+            assert!(!newer(bad));
         }
     }
-
-    Ok("Actualización descargada. Reiniciando Super TV...".to_string())
 }

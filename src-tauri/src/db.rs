@@ -155,13 +155,62 @@ fn open_db() -> Result<Connection, String> {
     Ok(conn)
 }
 
+const CATALOG_SHRINK_DENOMINATOR: usize = 4;
+const CATALOG_SHRINK_MIN_NUMERATOR: usize = 3;
+
+fn catalog_rewrite_is_safe(
+    existing_vod: usize,
+    existing_live: usize,
+    new_vod: usize,
+    new_live: usize,
+) -> bool {
+    if new_vod == 0 && new_live == 0 {
+        return false;
+    }
+    let keeps_vod = existing_vod == 0
+        || new_vod.saturating_mul(CATALOG_SHRINK_DENOMINATOR)
+            >= existing_vod.saturating_mul(CATALOG_SHRINK_MIN_NUMERATOR);
+    let keeps_live = existing_live == 0
+        || new_live.saturating_mul(CATALOG_SHRINK_DENOMINATOR)
+            >= existing_live.saturating_mul(CATALOG_SHRINK_MIN_NUMERATOR);
+    keeps_vod && keeps_live
+}
+
+pub fn catalog_replacement_is_safe(new_vod: usize, new_live: usize) -> bool {
+    let Ok(conn) = open_db() else { return false };
+    let existing_vod: usize = conn
+        .query_row("SELECT COUNT(*) FROM vod_items", [], |r| r.get::<_, i64>(0))
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+    let existing_live: usize = conn
+        .query_row("SELECT COUNT(*) FROM live_channels", [], |r| r.get::<_, i64>(0))
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+    catalog_rewrite_is_safe(existing_vod, existing_live, new_vod, new_live)
+}
+
 pub fn save_catalog_sqlite(
     vod: &[MediaItem],
     live_categories: &[LiveCategory],
     live_by_cat: &HashMap<String, Vec<MediaItem>>,
 ) -> Result<(), String> {
+    if vod.is_empty() && live_by_cat.is_empty() {
+        return Ok(());
+    }
     let mut conn = open_db()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let existing_vod: usize = tx
+        .query_row("SELECT COUNT(*) FROM vod_items", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .max(0) as usize;
+    let existing_live: usize = tx
+        .query_row("SELECT COUNT(*) FROM live_channels", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .max(0) as usize;
+    let new_live: usize = live_by_cat.values().map(Vec::len).sum();
+    if !catalog_rewrite_is_safe(existing_vod, existing_live, vod.len(), new_live) {
+        return Ok(());
+    }
 
     tx.execute("DELETE FROM vod_items", []).map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM vod_fts", []).map_err(|e| e.to_string())?;
@@ -176,9 +225,17 @@ pub fn save_catalog_sqlite(
         for item in vod {
             if let Ok(json) = serde_json::to_string(item) {
                 let tn = norm_search(&item.title);
-                let gn = norm_search(item.group.as_deref().unwrap_or(""));
+                let tn_fts = match item.original_title.as_deref() {
+                    Some(ot) if !ot.trim().is_empty() => format!("{} {}", tn, norm_search(ot)),
+                    _ => tn.clone(),
+                };
+                let gn = format!(
+                    "{} {}",
+                    norm_search(item.group.as_deref().unwrap_or("")),
+                    norm_search(&item.source_name)
+                );
                 let _ = stmt_item.execute(params![item.id, tn, item.kind, item.source_id, json]);
-                let _ = stmt_fts.execute(params![item.id, tn, gn]);
+                let _ = stmt_fts.execute(params![item.id, tn_fts, gn.trim()]);
             }
         }
     }
@@ -273,18 +330,19 @@ pub fn load_catalog_sqlite() -> Option<(Vec<MediaItem>, Vec<LiveCategory>, HashM
     Some((vod, live_categories, live_by_cat))
 }
 
-/// Ultra-fast (<1ms) FTS5 prefix search across all cached VOD titles & groups.
+/// Ultra-fast (<2ms) FTS5 prefix search across all cached VOD titles & groups.
+/// Runs strict AND first (exact multi-word matches), then fills remaining slots with OR
+/// so multi-word queries still return rich results from ALL APIs (Magis, StarLatino, VideoAPI, LaMovie, TMDB).
 pub fn search_vod_fts5(query: &str, limit: usize) -> Vec<MediaItem> {
     let clean = norm_search(query);
     let tokens: Vec<String> = clean
         .split_whitespace()
-        .filter(|t| !t.is_empty())
+        .filter(|t| t.len() >= 2)
         .map(|t| format!("{}*", t.replace('"', "")))
         .collect();
     if tokens.is_empty() {
         return vec![];
     }
-    let fts_expr = tokens.join(" AND ");
     let Ok(conn) = open_db() else {
         return vec![];
     };
@@ -297,12 +355,39 @@ pub fn search_vod_fts5(query: &str, limit: usize) -> Vec<MediaItem> {
     ) else {
         return vec![];
     };
-    let Ok(rows) = stmt.query_map(params![fts_expr, limit as i64], |r| r.get::<_, String>(0)) else {
-        return vec![];
-    };
-    rows.flatten()
-        .filter_map(|j| serde_json::from_str::<MediaItem>(&j).ok())
-        .collect()
+
+    let mut out = Vec::with_capacity(limit);
+    let mut seen = std::collections::HashSet::new();
+
+    let and_expr = tokens.join(" AND ");
+    if let Ok(rows) = stmt.query_map(params![and_expr, limit as i64], |r| r.get::<_, String>(0)) {
+        for j in rows.flatten() {
+            if let Ok(item) = serde_json::from_str::<MediaItem>(&j) {
+                if seen.insert(item.id.clone()) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+
+    if out.len() < limit && tokens.len() > 1 {
+        let or_expr = tokens.join(" OR ");
+        let rem = (limit - out.len()) as i64;
+        if let Ok(rows) = stmt.query_map(params![or_expr, rem + 40], |r| r.get::<_, String>(0)) {
+            for j in rows.flatten() {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Ok(item) = serde_json::from_str::<MediaItem>(&j) {
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /* ───────── 1. WATCH PROGRESS ("SEGUIR VIENDO" PER PROFILE) ───────── */
@@ -359,6 +444,36 @@ pub fn list_watch_progress(profile_id: &str, limit: usize) -> Vec<WatchProgressR
         return vec![];
     };
     rows.flatten().collect()
+}
+
+fn delete_watch_progress_in(
+    conn: &Connection,
+    profile_id: &str,
+    item_id: &str,
+) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM watch_progress WHERE profile_id = ?1 AND item_id = ?2",
+        params![profile_id, item_id],
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn delete_watch_progress(profile_id: &str, item_id: &str) -> Result<(), String> {
+    let conn = open_db()?;
+    delete_watch_progress_in(&conn, profile_id, item_id).map(|_| ())
+}
+
+fn clear_watch_progress_in(conn: &Connection, profile_id: &str) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM watch_progress WHERE profile_id = ?1",
+        params![profile_id],
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn clear_watch_progress(profile_id: &str) -> Result<(), String> {
+    let conn = open_db()?;
+    clear_watch_progress_in(&conn, profile_id).map(|_| ())
 }
 
 pub fn get_watch_progress(profile_id: &str, item_id: &str) -> Option<WatchProgressRow> {
@@ -539,6 +654,14 @@ pub fn upsert_download(row: &OfflineDownloadRow) -> Result<(), String> {
     Ok(())
 }
 
+/// A download that was running when the app closed or crashed is not running any
+/// more: show it as paused so Offline offers to resume it instead of a stuck bar.
+pub fn mark_interrupted_downloads() -> usize {
+    let Ok(conn) = open_db() else { return 0 };
+    conn.execute("UPDATE downloads SET status = 'paused' WHERE status = 'downloading'", [])
+        .unwrap_or(0)
+}
+
 pub fn list_downloads() -> Vec<OfflineDownloadRow> {
     let Ok(conn) = open_db() else { return vec![] };
     let Ok(mut stmt) = conn.prepare(
@@ -585,6 +708,25 @@ pub fn kv_set(k: &str, v: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn read_value(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT v FROM kv_store WHERE k = ?1", [key], |row| row.get(0)).ok()
+}
+
+pub fn kv_get(key: &str) -> Option<String> {
+    // A cold cache is a miss. Avoid schema setup and loading unrelated settings for each poster.
+    let conn = Connection::open_with_flags(db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    read_value(&conn, key)
+}
+
+#[test]
+fn poster_lookup_matches_only_the_requested_key() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE kv_store(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        INSERT INTO kv_store VALUES ('poster:movie:2026:A', 'one'), ('poster:series:2026:A', 'two');").unwrap();
+    assert_eq!(read_value(&conn, "poster:series:2026:A").as_deref(), Some("two"));
+    assert_eq!(read_value(&conn, "poster:movie:2025:A"), None);
+}
+
 pub fn kv_get_all() -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(conn) = open_db() else { return out };
@@ -600,23 +742,160 @@ pub fn kv_get_all() -> HashMap<String, String> {
     out
 }
 
-/* ───────── 6. IMAGE CACHE INDEX IN SQLITE (POSTERS & TV LOGOS) ───────── */
-pub fn upsert_image_cache(url: &str, local_path: &str, mime: &str, size_bytes: u64) {
-    let Ok(conn) = open_db() else { return };
-    let now = chrono::Utc::now().timestamp();
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO image_cache (url, local_path, mime, size_bytes, last_used_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![url, local_path, mime, size_bytes as i64, now],
-    );
+// VACUUM INTO reads a consistent snapshot, including committed WAL pages.
+pub fn snapshot_into(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let conn = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let dest = dest.to_str().ok_or("Ruta de copia no válida")?;
+    conn.execute("VACUUM INTO ?1", [dest]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
-pub fn lookup_image_cache(url: &str) -> Option<(String, String)> {
-    let conn = open_db().ok()?;
-    conn.query_row(
-        "SELECT local_path, mime FROM image_cache WHERE url = ?1",
-        params![url],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    )
-    .ok()
+#[test]
+fn snapshot_includes_wal_and_preserves_existing_backup() {
+    let dir = std::env::temp_dir().join(format!("supertv-wal-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+    std::fs::create_dir(&dir).unwrap();
+    let src = dir.join("active.db");
+    let dst = dir.join("snapshot.db");
+    let live = Connection::open(&src).unwrap();
+    live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER); INSERT INTO items VALUES(7);").unwrap();
+    snapshot_into(&src, &dst).unwrap();
+    live.execute_batch("INSERT INTO items VALUES(8);").unwrap();
+    assert!(snapshot_into(&src, &dst).is_err());
+    let backup = Connection::open(&dst).unwrap();
+    assert_eq!(backup.query_row("SELECT SUM(id) FROM items", [], |row| row.get::<_, i64>(0)).unwrap(), 7);
+    drop(backup);
+    drop(live);
+    std::fs::remove_file(src).unwrap();
+    std::fs::remove_file(dst).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(test)]
+mod catalog_guard_tests {
+    use super::catalog_rewrite_is_safe;
+
+    #[test]
+    fn empty_and_partial_rewrites_are_rejected() {
+        assert!(!catalog_rewrite_is_safe(13114, 3220, 0, 0));
+        assert!(!catalog_rewrite_is_safe(13114, 3220, 600, 160));
+        assert!(!catalog_rewrite_is_safe(13114, 3220, 6000, 3220));
+        assert!(!catalog_rewrite_is_safe(13114, 3220, 13114, 0));
+    }
+
+    #[test]
+    fn full_and_initial_catalog_rewrites_are_allowed() {
+        assert!(catalog_rewrite_is_safe(0, 0, 13114, 3220));
+        assert!(catalog_rewrite_is_safe(13114, 3220, 13114, 3220));
+        assert!(catalog_rewrite_is_safe(13114, 3220, 14000, 3400));
+        assert!(catalog_rewrite_is_safe(13114, 3220, 10000, 2500));
+    }
+}
+
+#[cfg(test)]
+mod watch_progress_delete_tests {
+    use super::{clear_watch_progress_in, delete_watch_progress_in};
+    use rusqlite::{params, Connection};
+
+    fn seeded_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE watch_progress (
+                profile_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                PRIMARY KEY (profile_id, item_id)
+            );",
+        )
+        .unwrap();
+        for (profile, item) in [
+            ("p1", "movie_a"),
+            ("p1", "movie_b"),
+            ("p2", "movie_a"),
+        ] {
+            conn.execute(
+                "INSERT INTO watch_progress (profile_id, item_id) VALUES (?1, ?2)",
+                params![profile, item],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn entries(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT profile_id, item_id FROM watch_progress ORDER BY profile_id, item_id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn delete_removes_only_the_selected_item_and_profile() {
+        let conn = seeded_db();
+        assert_eq!(delete_watch_progress_in(&conn, "p1", "movie_a").unwrap(), 1);
+        assert_eq!(delete_watch_progress_in(&conn, "p1", "movie_a").unwrap(), 0);
+        assert_eq!(
+            entries(&conn),
+            vec![
+                ("p1".to_string(), "movie_b".to_string()),
+                ("p2".to_string(), "movie_a".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_removes_only_the_selected_profile() {
+        let conn = seeded_db();
+        assert_eq!(clear_watch_progress_in(&conn, "p1").unwrap(), 2);
+        assert_eq!(clear_watch_progress_in(&conn, "p1").unwrap(), 0);
+        assert_eq!(
+            entries(&conn),
+            vec![("p2".to_string(), "movie_a".to_string())]
+        );
+    }
+}
+
+/// Probe without renaming the user's database or deleting WAL files on a busy disk.
+fn probe_database(conn: &Connection) -> Result<(), String> {
+    let status: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if status != "ok" {
+        return Err("SQLite informó un error de integridad. Conserva la base y sus archivos auxiliares.".into());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO kv_store(k,v) VALUES ('__health_probe','ok')", [])
+        .map_err(|e| e.to_string())?;
+    tx.rollback().map_err(|e| e.to_string())
+}
+
+pub fn health_check() -> Result<String, String> {
+    let conn = open_db()?;
+    probe_database(&conn).map_err(|e| format!("No se pudo verificar SQLite. Reintenta. {e}"))?;
+    if let Some(parent) = db_path().parent() {
+        std::fs::create_dir_all(parent.join("img_cache"))
+            .map_err(|e| format!("No se pudo crear caché de imágenes: {e}"))?;
+    }
+    Ok("SQLite y caché local listos".to_string())
+}
+
+#[test]
+fn check_retries_locked_database_and_preserves_values() {
+    let dir = std::env::temp_dir().join(format!("supertv-test-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.db");
+    {
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE kv_store(k TEXT PRIMARY KEY, v TEXT);
+            INSERT INTO kv_store VALUES ('__health_probe','previous'); BEGIN IMMEDIATE;").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(probe_database(&reader).is_err());
+        writer.execute_batch("COMMIT").unwrap();
+        probe_database(&reader).unwrap();
+        assert_eq!(read_value(&reader, "__health_probe").as_deref(), Some("previous"));
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

@@ -1,0 +1,30 @@
+name: Checks
+
+# Fast checks for every pull request and push: UI tests, type check,
+# production build and the startup performance budget. No secrets are used.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type check
+        run: npx --yes -p typescript@5 tsc --noEmit --strict --target es2022 --module esnext --moduleResolution bundler --lib es2022,dom,dom.iterable --skipLibCheck --types vite/client src/main.ts
+      - name: UI tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Performance budget
+        run: npm run perf

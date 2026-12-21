@@ -2,7 +2,7 @@
  * Super TV v3 — Web & GitHub Pages Adapter (HTML5 + hls.js + Cloudflare Worker)
  * Activates automatically when running in a standard browser (no __TAURI__).
  */
-import Hls from 'hls.js';
+import type HlsPlayer from 'hls.js';
 
 export const IS_TAURI = Boolean((window as any).__TAURI__?.core?.invoke);
 
@@ -48,7 +48,8 @@ function proxifyStream(rawUrl: string): string {
 /* ─────────────────────────── WEB VIDEO ENGINE (hls.js) ─────────────────────────── */
 class WebVideoSlot {
   private video: HTMLVideoElement;
-  private hls: Hls | null = null;
+  private hls: HlsPlayer | null = null;
+  private generation = 0;
   private active = false;
   private lastError: string | null = null;
   private rect = { x: 0, y: 0, w: 0, h: 0, visible: false };
@@ -68,6 +69,7 @@ class WebVideoSlot {
       pointer-events: none;
     `;
     this.video.addEventListener('error', () => {
+      if (!this.active || !this.video.error) return;
       this.lastError = 'No se pudo reproducir este enlace en el navegador (CORS/codec).';
     });
     document.body.appendChild(this.video);
@@ -86,8 +88,10 @@ class WebVideoSlot {
     this.video.style.height = `${Math.round(h)}px`;
   }
 
-  open(url: string, startSec = 0) {
+  async open(url: string, startSec = 0, muted = false) {
     this.stop();
+    const generation = this.generation;
+    this.video.muted = muted;
     this.lastError = null;
     this.active = true;
     const finalUrl = proxifyStream(url);
@@ -95,8 +99,12 @@ class WebVideoSlot {
       this.video.style.display = 'block';
     }
 
-    const isHls = finalUrl.includes('.m3u8') || finalUrl.includes('/api/stream') && url.includes('.m3u8');
-    if (isHls && Hls.isSupported()) {
+    const isHls = /\.m3u8(?:[?#]|$)/i.test(url);
+    const Hls = isHls && !this.video.canPlayType('application/vnd.apple.mpegurl')
+      ? (await import('hls.js')).default : null;
+    if (generation !== this.generation) return;
+    if (Hls?.isSupported()) {
+      let recoveries = 0;
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: true,
@@ -106,11 +114,19 @@ class WebVideoSlot {
       hls.loadSource(finalUrl);
       hls.attachMedia(this.video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (generation !== this.generation) return;
         if (startSec > 1) this.video.currentTime = startSec;
         this.video.play().catch(() => {});
       });
       hls.on(Hls.Events.ERROR, (_e, data) => {
+        if (generation !== this.generation) return;
         if (data.fatal) {
+          if (++recoveries > 2) {
+            this.lastError = 'No se pudo recuperar la reproducción HLS.';
+            hls.destroy();
+            this.hls = null;
+            return;
+          }
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             hls.startLoad();
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
@@ -127,7 +143,7 @@ class WebVideoSlot {
         this.video.addEventListener(
           'loadedmetadata',
           () => {
-            this.video.currentTime = startSec;
+            if (generation === this.generation) this.video.currentTime = startSec;
           },
           { once: true }
         );
@@ -137,6 +153,7 @@ class WebVideoSlot {
   }
 
   stop() {
+    this.generation++;
     this.active = false;
     this.lastError = null;
     if (this.hls) {
@@ -186,7 +203,7 @@ class WebVideoSlot {
       }
     } catch {}
     return {
-      active: this.active,
+      active: this.active && !this.video.ended,
       playing: this.active && !this.video.paused && !this.video.ended,
       muted: this.video.muted,
       buffering: this.active && this.video.readyState < 3,
@@ -194,8 +211,8 @@ class WebVideoSlot {
       duration: Number.isFinite(this.video.duration) ? this.video.duration : 0,
       buffer_secs: bufferedSec,
       volume: Math.round(this.video.volume * 100),
-      fps: 60,
-      source_fps: 30,
+      fps: 0,
+      source_fps: 0,
       audio_tracks: [],
       sub_tracks: [],
       error: this.lastError,
@@ -676,7 +693,7 @@ export async function webInvoke<T>(cmd: string, args: Record<string, any> = {}):
       getSlot1().setRect(args.x || 0, args.y || 0, args.w || 0, args.h || 0, Boolean(args.visible));
       return undefined as T;
     case 'mpv_open':
-      getSlot1().open(String(args.url || ''), Number(args.startSec || args.start_sec || 0));
+      await getSlot1().open(String(args.url || ''), Number(args.startSec || args.start_sec || 0), !!args.muted);
       return undefined as T;
     case 'mpv_stop':
       getSlot1().stop();
@@ -707,7 +724,7 @@ export async function webInvoke<T>(cmd: string, args: Record<string, any> = {}):
       getSlot2().setRect(args.x || 0, args.y || 0, args.w || 0, args.h || 0, Boolean(args.visible));
       return undefined as T;
     case 'mpv2_open':
-      getSlot2().open(String(args.url || ''), 0);
+      await getSlot2().open(String(args.url || ''), 0, args.muted ?? true);
       return undefined as T;
     case 'mpv2_stop':
       getSlot2().stop();
@@ -717,15 +734,19 @@ export async function webInvoke<T>(cmd: string, args: Record<string, any> = {}):
       return undefined as T;
 
     /* ── Watch Progress (localStorage) ── */
+    case 'delete_watch_progress':
+    case 'clear_watch_progress':
     case 'save_watch_progress': {
-      try {
-        const list: any[] = JSON.parse(localStorage.getItem(PROGRESS_STORAGE_KEY) || '[]');
-        const row = args.row;
-        if (row?.item_id) {
-          const next = [row, ...list.filter((r) => !(r.profile_id === row.profile_id && r.item_id === row.item_id))].slice(0, 60);
-          localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next));
-        }
-      } catch {}
+      const list: any[] = JSON.parse(localStorage.getItem(PROGRESS_STORAGE_KEY) || '[]');
+      const row = args.row;
+      const pid = row?.profile_id ?? args.profileId ?? args.profile_id;
+      const itemId = row?.item_id ?? args.itemId ?? args.item_id;
+      if (!pid || (cmd !== 'clear_watch_progress' && !itemId)) throw new Error('Falta el perfil o el título.');
+      const others = list.filter(r => r.profile_id !== pid);
+      const current = list.filter(r => r.profile_id === pid && r.item_id !== itemId);
+      const next = cmd === 'clear_watch_progress' ? [] :
+        cmd === 'save_watch_progress' ? [row, ...current].slice(0, 60) : current;
+      localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify([...next, ...others]));
       return undefined as T;
     }
     case 'get_watch_progress_list': {

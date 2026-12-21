@@ -1,16 +1,20 @@
 {
   "name": "supertv-tauri",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/*.test.mjs",
     "build": "vite build",
+    "perf": "node scripts/perf-budget.mjs",
+    "check": "npm run build && npm run perf && npm test",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
-    "hls.js": "^1.7.5"
+    "hls.js": "^1.7.5",
+    "qrcode-generator": "2.0.4"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.0",

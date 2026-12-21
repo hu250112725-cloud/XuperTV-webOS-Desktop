@@ -81,7 +81,7 @@ impl AppHub {
                         if let Some(cu) = cover_url {
                             let c = client.clone();
                             tokio::spawn(async move {
-                                let _ = img_cache::get_or_fetch_image(&c, &cu).await;
+                                let _ = img_cache::get_or_fetch_image(&c, &cu, 260).await;
                             });
                         }
                     }

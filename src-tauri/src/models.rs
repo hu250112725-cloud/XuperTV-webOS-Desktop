@@ -5,6 +5,8 @@ use std::collections::HashMap;
 pub struct MediaItem {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub original_title: Option<String>,
     pub kind: String, // "movie" | "series" | "live"
     pub source_id: String,
     pub source_name: String,
@@ -13,6 +15,8 @@ pub struct MediaItem {
     pub description: Option<String>,
     pub rating: Option<String>,
     pub year: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
     pub group: Option<String>,
     pub stream_url: Option<String>,
     pub http_headers: HashMap<String, String>,
@@ -96,6 +100,8 @@ pub struct CatalogSnapshot {
     pub tmdb_count: usize,
     pub lamovie_count: usize,
     pub magis_count: usize,
+    #[serde(default)]
+    pub videoapi_count: usize,
     pub magis_ready: bool,
     pub live_categories: Vec<LiveCategory>,
     pub hero: Vec<MediaItem>,
@@ -123,6 +129,8 @@ pub struct PlayerStatus {
     pub source_fps: f64,
     pub audio_tracks: Vec<TrackInfo>,
     pub sub_tracks: Vec<TrackInfo>,
+    #[serde(default)]
+    pub video_tracks: Vec<VideoTrackInfo>,
     pub error: Option<String>,
     pub playback_serial: u64,
     pub first_frame_ms: Option<u64>,
@@ -133,6 +141,16 @@ pub struct TrackInfo {
     pub id: i64,
     pub title: String,
     pub lang: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoTrackInfo {
+    pub id: i64,
+    pub width: i64,
+    pub height: i64,
+    pub bitrate: i64,
+    pub codec: String,
     pub selected: bool,
 }
 

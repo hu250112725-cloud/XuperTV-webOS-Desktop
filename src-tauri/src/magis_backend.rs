@@ -1,8 +1,11 @@
 use crate::models::{LiveCategory, MediaItem, SeriesEpisode, StreamServer};
-use crate::providers::{detect_anime, detect_kids, norm_search};
+use crate::providers::{
+    detect_anime, detect_kids, is_placeholder_title, is_unreleased_date, norm_search,
+    normalize_release_date,
+};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -269,6 +272,7 @@ impl MagisBackend {
                 Some(MediaItem {
                     id: format!("supertv_live_{}", if !code.is_empty() { code.clone() } else { title.clone() }),
                     title: title.clone(),
+                    original_title: None,
                     kind: "live".to_string(),
                     source_id: MAGIS_SOURCE_ID.to_string(),
                     source_name: "Super TV".to_string(),
@@ -277,6 +281,7 @@ impl MagisBackend {
                     description: None,
                     rating: None,
                     year: None,
+                    release_date: None,
                     group: Some(group.clone()),
                     stream_url,
                     http_headers: HashMap::new(),
@@ -410,6 +415,121 @@ impl MagisBackend {
             .collect()
     }
 
+    /// Load every page reported by the Magis catalog (`lastPage`), not a small
+    /// fixed cap: movies alone have 255 pages (7.6k titles) and truncating at
+    /// 12 pages silently erased most of the catalog on the next sync.
+    pub async fn load_catalog_all(&self, client: &Client, post_type: &str) -> Vec<MediaItem> {
+        const MAGIS_CATALOG_MAX_PAGES: usize = 300;
+        const MAGIS_FETCH_CONCURRENCY: usize = 10;
+
+        let Some((port, token)) = self.endpoint() else {
+            return Vec::new();
+        };
+        let first = match call_raw(
+            client,
+            port,
+            &token,
+            "catalogPage",
+            json!({"postType": post_type, "page": 1, "orderBy": "latest"}),
+            22,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let push_items = |data: &Value, out: &mut Vec<MediaItem>, seen: &mut HashSet<String>| {
+            if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+                for m in arr {
+                    if let Some(it) = map_magis_vod(m, post_type) {
+                        if seen.insert(it.id.clone()) {
+                            out.push(it);
+                        }
+                    }
+                }
+            }
+        };
+        push_items(&first, &mut out, &mut seen);
+
+        let as_usize = |v: Option<&Value>| -> Option<usize> {
+            let v = v?;
+            v.as_u64()
+                .map(|n| n as usize)
+                .or_else(|| v.as_str().and_then(|s| s.parse::<usize>().ok()))
+        };
+        let first_len = first
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let last_page = as_usize(first.get("lastPage"))
+            .or_else(|| {
+                let total = as_usize(first.get("total"))?;
+                if first_len == 0 {
+                    None
+                } else {
+                    Some((total + first_len - 1) / first_len)
+                }
+            })
+            .unwrap_or(1)
+            .clamp(1, MAGIS_CATALOG_MAX_PAGES);
+        if last_page <= 1 || first_len == 0 {
+            return out;
+        }
+
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAGIS_FETCH_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        let post_type_owned = post_type.to_string();
+        for page in 2..=last_page {
+            let client = client.clone();
+            let token = token.clone();
+            let pt = post_type_owned.clone();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let mut data = None;
+                for attempt in 0..2 {
+                    if let Ok(v) = call_raw(
+                        &client,
+                        port,
+                        &token,
+                        "catalogPage",
+                        json!({"postType": pt, "page": page as i64, "orderBy": "latest"}),
+                        22,
+                    )
+                    .await
+                    {
+                        if v.get("items").and_then(|x| x.as_array()).is_some() {
+                            data = Some(v);
+                            break;
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+                (page, data)
+            });
+        }
+
+        let mut pages: Vec<(usize, Option<Value>)> = Vec::with_capacity(last_page);
+        while let Some(res) = set.join_next().await {
+            if let Ok(pair) = res {
+                pages.push(pair);
+            }
+        }
+        pages.sort_by_key(|(page, _)| *page);
+        for (_, data) in pages {
+            if let Some(data) = data {
+                push_items(&data, &mut out, &mut seen);
+            }
+        }
+        out
+    }
+
     pub async fn search_vod(&self, client: &Client, query: &str) -> Vec<MediaItem> {
         if !self.is_ready() || query.trim().is_empty() {
             return vec![];
@@ -441,30 +561,48 @@ impl MagisBackend {
         let Ok(detail) = self.call(client, "detail", json!({"contentId": cid}), 20).await else {
             return vec![];
         };
-        let mut out = Vec::new();
-        let mut seen_keys = std::collections::HashSet::new();
-        let mut seasons_to_fetch: Vec<i32> = Vec::new();
-
-        let mut add_ep = |ep: &Value, default_season: i32| {
+        let mut out: Vec<SeriesEpisode> = Vec::new();
+        let mut seen_keys: HashSet<(i32, i32)> = HashSet::new();
+        let as_i32 = |v: &Value| -> Option<i32> {
+            v.as_i64()
+                .map(|n| n as i32)
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+        };
+        let add_ep = |out: &mut Vec<SeriesEpisode>,
+                      seen_keys: &mut HashSet<(i32, i32)>,
+                      ep: &Value,
+                      default_season: i32,
+                      season_override: Option<i32>,
+                      series_ref: &str| {
             let ep_id = ep
                 .get("contentId")
                 .or_else(|| ep.get("id"))
-                .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
                 .unwrap_or_default();
             if ep_id.is_empty() {
                 return;
             }
-            let season = ep
-                .get("season")
-                .or_else(|| ep.get("seasonNum"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or(default_season as i64) as i32;
+            let season = season_override
+                .or_else(|| ep.get("season").or_else(|| ep.get("seasonNum")).and_then(as_i32))
+                .unwrap_or(default_season);
             let num = ep
                 .get("episode")
                 .or_else(|| ep.get("episodeNumber"))
                 .or_else(|| ep.get("episodeIndex"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or((out.len() + 1) as i64) as i32;
+                .or_else(|| ep.get("number"))
+                .and_then(as_i32)
+                .unwrap_or_else(|| {
+                    out.iter()
+                        .filter(|e| e.season == season)
+                        .map(|e| e.episode)
+                        .max()
+                        .unwrap_or(0)
+                        + 1
+                });
             if !seen_keys.insert((season, num)) {
                 return;
             }
@@ -480,62 +618,139 @@ impl MagisBackend {
                 season,
                 episode: num,
                 stream_url: String::new(),
-                still_url: ep.get("poster").or_else(|| ep.get("still")).and_then(|v| v.as_str()).map(|s| s.to_string()),
-                overview: ep.get("synopsis").or_else(|| ep.get("description")).and_then(|v| v.as_str()).map(|s| s.to_string()),
+                still_url: ep
+                    .get("picture")
+                    .or_else(|| ep.get("poster"))
+                    .or_else(|| ep.get("still"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                overview: ep
+                    .get("synopsis")
+                    .or_else(|| ep.get("description"))
+                    .or_else(|| ep.get("overview"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 lamovie_ep_path: None,
                 backend_content_id: Some(ep_id),
-                backend_series_id: Some(cid.to_string()),
+                backend_series_id: Some(series_ref.to_string()),
             });
         };
 
-        if let Some(arr) = detail.get("episodes").or_else(|| detail.get("episodeList")).and_then(|v| v.as_array()) {
-            for ep in arr {
-                add_ep(ep, 1);
-            }
-        }
-        if let Some(seasons) = detail.get("seasons").and_then(|v| v.as_array()) {
-            for s in seasons {
-                let s_num = s
-                    .get("season")
-                    .or_else(|| s.get("number"))
-                    .or_else(|| s.get("seasonNum"))
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|x| x.parse().ok())))
-                    .unwrap_or(1) as i32;
-                let eps_arr = s.get("episodes").and_then(|v| v.as_array());
-                if let Some(eps) = eps_arr.filter(|a| !a.is_empty()) {
-                    for ep in eps {
-                        add_ep(ep, s_num);
-                    }
-                } else if cid.starts_with("mz_") && s_num >= 1 && !seasons_to_fetch.contains(&s_num) {
-                    seasons_to_fetch.push(s_num);
+        let seasons_arr = detail
+            .get("seasons")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let is_mz = cid.starts_with("mz_");
+        let has_dict_seasons = seasons_arr.iter().any(|s| s.is_object());
+        let mut int_seasons: Vec<i32> = Vec::new();
+        for s in &seasons_arr {
+            if let Some(n) = as_i32(s) {
+                if n >= 1 && !int_seasons.contains(&n) {
+                    int_seasons.push(n);
                 }
             }
         }
+        let top_episodes = |detail: &Value| -> Vec<Value> {
+            detail
+                .get("episodes")
+                .or_else(|| detail.get("episodeList"))
+                .or_else(|| detail.get("items"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
 
-        // Load EVERY season for MovieZone (`mz_*`) series & anime!
-        if cid.starts_with("mz_") {
-            if seasons_to_fetch.is_empty() {
-                seasons_to_fetch.push(1);
-            }
-            let mut extra_eps: Vec<(Value, i32)> = Vec::new();
-            for s_num in seasons_to_fetch {
-                if let Ok(s_data) = self
-                    .call(client, "catalogEpisodes", json!({"contentId": cid, "season": s_num}), 18)
-                    .await
-                {
-                    if let Some(arr) = s_data
-                        .get("episodes")
-                        .or_else(|| s_data.get("items"))
-                        .and_then(|v| v.as_array())
+        if is_mz || (!has_dict_seasons && !int_seasons.is_empty()) {
+            // MovieZone catalog series expose numbered seasons. `detail` only
+            // includes the first season, so fetch every reported season.
+            if int_seasons.is_empty() {
+                for ep in top_episodes(&detail) {
+                    add_ep(&mut out, &mut seen_keys, &ep, 1, None, cid);
+                }
+            } else {
+                for s_num in int_seasons {
+                    if let Ok(s_data) = self
+                        .call(client, "catalogEpisodes", json!({"contentId": cid, "season": s_num}), 18)
+                        .await
                     {
-                        for ep in arr {
-                            extra_eps.push((ep.clone(), s_num));
+                        if let Some(arr) = s_data
+                            .get("episodes")
+                            .or_else(|| s_data.get("items"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for ep in arr {
+                                add_ep(&mut out, &mut seen_keys, ep, s_num, Some(s_num), cid);
+                            }
                         }
                     }
                 }
             }
-            for (ep, s_num) in &extra_eps {
-                add_ep(ep, *s_num);
+        } else if has_dict_seasons {
+            // Hex-ID Magis series: each entry in `seasons` is itself a
+            // content ID. Its `detail` response holds that season's episodes,
+            // and resolution needs the season ID as `seriesContentId`.
+            let mut used_nums: HashSet<i32> = HashSet::new();
+            for s in &seasons_arr {
+                let Some(obj) = s.as_object() else {
+                    continue;
+                };
+                let Some(sid) = obj
+                    .get("id")
+                    .or_else(|| obj.get("contentId"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|x| x.trim().to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .filter(|x| !x.is_empty())
+                else {
+                    continue;
+                };
+                let raw_num = obj
+                    .get("number")
+                    .or_else(|| obj.get("season"))
+                    .or_else(|| obj.get("seasonNum"))
+                    .and_then(as_i32)
+                    .filter(|n| *n >= 1)
+                    .unwrap_or(1);
+                // Some packs repeat a season number (e.g. two "Temporada 2"
+                // entries). Keep each entry distinct instead of merging them.
+                let mut s_num = raw_num;
+                while used_nums.contains(&s_num) {
+                    s_num += 1;
+                }
+                used_nums.insert(s_num);
+
+                let mut eps = Vec::new();
+                if let Ok(sd) = self
+                    .call(client, "detail", json!({"contentId": sid}), 20)
+                    .await
+                {
+                    eps = top_episodes(&sd);
+                }
+                if eps.is_empty() {
+                    if let Some(inline) = obj.get("episodes").and_then(|v| v.as_array()) {
+                        eps = inline.clone();
+                    }
+                }
+                for ep in &eps {
+                    add_ep(&mut out, &mut seen_keys, ep, s_num, Some(s_num), &sid);
+                }
+            }
+            if out.is_empty() {
+                for ep in top_episodes(&detail) {
+                    add_ep(&mut out, &mut seen_keys, &ep, 1, None, cid);
+                }
+            }
+        } else {
+            let default_season = detail
+                .get("item")
+                .and_then(|i| i.get("season"))
+                .and_then(as_i32)
+                .unwrap_or(1);
+            for ep in top_episodes(&detail) {
+                add_ep(&mut out, &mut seen_keys, &ep, default_season, None, cid);
             }
         }
 
@@ -551,10 +766,27 @@ impl MagisBackend {
         title: &str,
         episode_num: Option<i32>,
     ) -> Result<StreamServer, String> {
+        self.resolve_vod_with_quality(client, content_id, series_id, title, episode_num, "1080")
+            .await
+    }
+
+    pub async fn resolve_vod_with_quality(
+        &self,
+        client: &Client,
+        content_id: &str,
+        series_id: Option<&str>,
+        title: &str,
+        episode_num: Option<i32>,
+        quality: &str,
+    ) -> Result<StreamServer, String> {
+        let q = match quality {
+            "480" | "720" | "1080" => quality,
+            _ => "1080",
+        };
         let mut payload = json!({
             "contentId": content_id,
             "title": title,
-            "quality": "1080",
+            "quality": q,
         });
         if let Some(sid) = series_id {
             payload["seriesContentId"] = json!(sid);
@@ -598,8 +830,8 @@ impl MagisBackend {
             }
         }
         Ok(StreamServer {
-            id: format!("magis_vod_{}", content_id),
-            label: "Super TV / Magis Directo (Latino)".to_string(),
+            id: format!("magis_vod_{}_{}", content_id, q),
+            label: format!("Super TV / Magis {}p (Latino)", q),
             language: "Latino".to_string(),
             stream_url: chosen,
             http_headers: headers,
@@ -611,6 +843,7 @@ impl MagisBackend {
         &self,
         client: &Client,
         title: &str,
+        expected_year: Option<&str>,
         is_series: bool,
         season: i32,
         episode: i32,
@@ -625,14 +858,34 @@ impl MagisBackend {
             .ok()?;
         let arr = data.get("items").and_then(|v| v.as_array())?;
         let target_norm = norm_search(clean);
+        let want_yr = expected_year.and_then(|y| y.get(..4)).and_then(|y| y.parse::<i32>().ok());
         let matched = arr.iter().find(|m| {
             let ct = m
                 .get("title")
                 .or_else(|| m.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let cn = norm_search(ct);
-            !cn.is_empty() && (cn == target_norm || cn.contains(&target_norm) || target_norm.contains(&cn))
+            let ct_clean = ct.split('(').next().unwrap_or(ct).trim();
+            let cn = norm_search(ct_clean);
+            if cn.is_empty() || cn != target_norm {
+                return false;
+            }
+            if let Some(wy) = want_yr {
+                let cy = m
+                    .get("year")
+                    .or_else(|| m.get("releaseDate"))
+                    .and_then(|v| {
+                        v.as_i64()
+                            .map(|n| n as i32)
+                            .or_else(|| v.as_str().and_then(|s| s.get(..4)).and_then(|s| s.parse().ok()))
+                    });
+                if let Some(cy_val) = cy {
+                    if (wy - cy_val).abs() > 1 {
+                        return false;
+                    }
+                }
+            }
+            true
         })?;
         let cid = matched
             .get("contentId")
@@ -647,10 +900,11 @@ impl MagisBackend {
             .iter()
             .find(|e| e.season == season && e.episode == episode)
             .or_else(|| eps.first())?;
+        let series_ref = ep.backend_series_id.as_deref().unwrap_or(&cid);
         self.resolve_vod(
             client,
             ep.backend_content_id.as_deref().unwrap_or(&ep.id),
-            Some(&cid),
+            Some(series_ref),
             clean,
             Some(ep.episode),
         )
@@ -671,7 +925,27 @@ fn map_magis_vod(m: &Value, default_root: &str) -> Option<MediaItem> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if title.is_empty() {
+    if title.is_empty() || is_placeholder_title(&title) {
+        return None;
+    }
+    let release_date = normalize_release_date(
+        m.get("releaseDate")
+            .or_else(|| m.get("release_date"))
+            .or_else(|| m.get("first_air_date"))
+            .and_then(|v| v.as_str()),
+    );
+    let mut year = m
+        .get("year")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+        .filter(|s| !s.is_empty() && s != "—" && s != "-");
+    if year.is_none() {
+        if let Some(d) = release_date.as_deref() {
+            if let Some(y) = d.get(..4).filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
+                year = Some(y.to_string());
+            }
+        }
+    }
+    if is_unreleased_date(release_date.as_deref(), year.as_deref()) {
         return None;
     }
     let kind_str = format!(
@@ -727,9 +1001,18 @@ fn map_magis_vod(m: &Value, default_root: &str) -> Option<MediaItem> {
         || detect_anime(&title, &group);
     let is_kids = !is_anime && (default_root == "kids" || detect_kids(&title, &group));
 
+    let original_title = m
+        .get("originalTitle")
+        .or_else(|| m.get("original_title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&title))
+        .map(|s| s.to_string());
+
     Some(MediaItem {
         id: format!("magis_{}", cid),
         title,
+        original_title,
         kind: if is_series { "series".to_string() } else { "movie".to_string() },
         source_id: MAGIS_SOURCE_ID.to_string(),
         source_name: "Super TV".to_string(),
@@ -737,7 +1020,8 @@ fn map_magis_vod(m: &Value, default_root: &str) -> Option<MediaItem> {
         backdrop_url: backdrop,
         description: m.get("synopsis").or_else(|| m.get("description")).or_else(|| m.get("plot")).and_then(|v| v.as_str()).map(|s| s.to_string()),
         rating: m.get("score").or_else(|| m.get("rating")).and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_f64().map(|n| format!("{:.1}", n)))),
-        year: m.get("year").and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string()))),
+        year,
+        release_date,
         group: Some(group),
         stream_url: None,
         http_headers: HashMap::new(),
