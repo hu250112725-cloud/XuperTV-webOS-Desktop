@@ -1,3 +1,50 @@
+# 📺 Super TV v3.1.0 — Novedades
+
+Todo lo que cambió desde la v3.0.0 en la versión de escritorio (Windows). Más abajo siguen las notas completas de la v3.0.0.
+
+## ▶️ Reproducción
+
+- **Fuentes unificadas:** todas las fuentes (Catálogo Principal, StarLatino, Magis, LaMovie, TMDB y VideoAPI) se buscan juntas. StarLatino carga en segundo plano y ya no frena cada título; Magis tiene un tope de 5–8 s. Si una fuente falla o tarda, se prueba VideoAPI antes de rendirse.
+- **Recuperación automática ante fallos:** hasta 6 intentos sin que hagas nada: reconecta la misma fuente donde ibas, prueba otro servidor y, si hace falta, pide enlaces nuevos.
+- **Saltar créditos:** botón «Saltar créditos» en los últimos 2 minutos del episodio (tecla **N**). La app aprende por serie cuánto duran los créditos y la cuenta atrás del siguiente episodio empieza justo ahí. «Saltar intro» sigue igual.
+- **Idioma y subtítulos por serie:** si elegís audio en inglés o apagás los subtítulos, los siguientes episodios de esa serie se abren igual.
+- **Miniaturas en la barra de reproducción:** al pasar el ratón por la barra se ve la escena de ese momento (en enlaces de vídeo directos).
+- **Episodios vistos y progreso por temporada:** marca de visto en cada episodio, avance de cada temporada en sus pestañas, botón «Continuar · TxEy» y opción para marcar o desmarcar la temporada entera.
+- **Menos tirones:** la ventana del vídeo ya no se recoloca cada medio segundo si no cambió nada, lo que provocaba saltos periódicos en la imagen.
+- **Caché de vídeo según la memoria del equipo** (de 96 a 384 MB) para equipos con poca RAM.
+
+## 🏠 Inicio y catálogo
+
+- **Rediseño cinematográfico de Inicio:** destacado más grande con zoom lento, transición entre títulos, viñeta, columna «A continuación» y barra de tiempo en el punto activo.
+- **Prioridad a lo que funciona:** la app recuerda qué títulos reprodujeron bien y cuáles fallaron. Las filas muestran primero los que funcionan, aparece la fila «Listas para ver ahora» y el destacado evita títulos con fallos.
+- **Nuevos episodios:** cada 6 horas revisa las series de Mi Lista e Historial; si sale un episodio nuevo te avisa y aparece en la fila «Nuevos episodios».
+- **Filtros en Películas y Series:** por categoría, década, nota mínima y «Solo que funcionan».
+- **Portadas más rápidas:** se piden en el tamaño justo, se precargan por fila y no se descargan dos veces.
+- **Más fluidez al desplazarte:** menos capas gráficas, animaciones más livianas y las tarjetas no reaccionan al ratón mientras te desplazás.
+- **Corrección:** la fila de servicios (Todo, Netflix, Disney+…) ya no queda tapada por el borde del destacado.
+
+## 📥 Descargas
+
+- **Descarga de fuentes HLS (`.m3u8`):** ahora se pueden guardar, incluidas las cifradas con AES-128. Elige la mejor calidad, baja 4 fragmentos a la vez y avisa si no hay espacio. Las emisiones en directo, el DRM y las fuentes con audio separado no se pueden descargar y lo indica con un mensaje claro.
+- **Resistentes a cortes:** si el servidor corta la conexión una y otra vez, la descarga sigue en tramos de 8 MB y solo se rinde si deja de avanzar. «Reintentar» reutiliza las cabeceras originales.
+- **Administrador de descargas:** espacio libre y usado, botón para abrir la carpeta, filtros (Todas, En curso, Pausadas o fallidas, Listas), progreso en vivo y confirmación antes de borrar.
+- **La cola sobrevive al cierre:** si cerrás la app con descargas en curso, quedan en pausa para reanudarlas después.
+- **Temporadas completas:** «Descargar temporada» usa un archivo directo y, si no hay, la fuente HLS.
+
+## 🛡️ Anuncios y rastreadores
+
+- **Bloqueador integrado:** en el reproductor de VideoAPI se bloquean anuncios de vídeo (VAST/VPAID), ventanas emergentes, publicidad de casinos y apuestas (incluida la red AdAngle) y rastreadores.
+- El botón 🛡 muestra cuántos se bloquearon y, al pasar el ratón, si el filtro está activo. Se puede desactivar desde el mismo botón.
+
+## ✨ Otras mejoras
+
+- Subtítulos desde OpenSubtitles, envío a Chromecast y a televisores DLNA.
+- PIN por perfil y modo infantil; copia de seguridad cifrada.
+- TV en vivo: pausa, grabación y mosaico de 4 canales.
+- Recomendaciones «Porque viste…» y Top 10 por puntuación.
+- Mensajes de error más claros y esqueletos de carga al cambiar de sección.
+
+---
 # 📺 Super TV v3.0.0 — Edición Nativa (Rust + Tauri v2 + shinchiro libmpv 2026)
 
 Nueva generación de **Super TV**, reescrita desde cero en **Rust + Tauri v2** para escritorio (con motor **shinchiro `libmpv` 2026 `gpu-next` / `libplacebo`**) y en **Kotlin Nativo + Jetpack Compose + Google Media3 ExoPlayer** para Android y Google TV.
